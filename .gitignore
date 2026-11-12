@@ -1,0 +1,17 @@
+.venv/
+__pycache__/
+*.egg-info/
+.pytest_cache/
+.env
+
+# DATA PRIBADI - tidak boleh pernah masuk repo (lihat CLAUDE.md).
+# Data asli tinggal di luar repo; pola di bawah hanya pagar kedua.
+portofolio*.json
+equity_curve*.json
+backups/
+reports/
+collected_data/
+historical_folder/
+*.log
+# Notebook menyimpan output sel, termasuk saldo dan total aset.
+*.ipynb
