@@ -1,6 +1,8 @@
-# portofolio-ml
+# zeNitH-ML
 
 Bagian dari Verifiable Crypto Portofolio Ledger.
+Nama repo di GitHub: `zeNitH-ML` dan `zeNitH-BE`. Folder lokalnya masih
+`portofolio-ml` dan `portofolio-be`, jadi path di bawah memakai nama folder.
 Rencana lengkap: `../portofolio-be/spec/PROJECT_PLAN.md`.
 Sebelum bekerja, baca bagian yang relevan: §0, §3.2, §5, §9, §10, §14 (Fase 0).
 
@@ -26,7 +28,7 @@ Sebelum bekerja, baca bagian yang relevan: §0, §3.2, §5, §9, §10, §14 (Fas
 ## Repo ini
 - Peran: oracle Python (pembukuan average cost lama, `crypto_analyzer`), kelak
   ml-worker dan lab riset.
-- Bergantung pada (versi dipin): spec dari `portofolio-be` (belum ada tag).
+- Bergantung pada (versi dipin): spec dari `zeNitH-BE` (belum ada tag).
 - Build / test / lint: `uv sync`, `uv run pytest`
 - Scope commit yang valid: `oracle`, `data`, `vol`, `var`, `regime`, `anomaly`,
   `cov`, `rag`, `worker`, `rlvr`, `exp`, `deps`
