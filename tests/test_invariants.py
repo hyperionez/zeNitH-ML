@@ -136,11 +136,9 @@ class TestInvariantPembukuan(unittest.TestCase):
                 self.assertEqual(a['external_capital'], t.portofolio['external_capital'])
 
     # ------------------------------------------------------------------ #
-    #  Celah yang diketahui: transaksi yang diterima add_transaction tapi
-    #  membuat persamaan 1 tidak imbang. Sengaja tidak ada di random_step.
-    #  expectedFailure = "belum diperbaiki"; begitu diperbaiki (ditolak
-    #  validasi ATAU dibuat imbang) test ini berubah jadi gagal dan
-    #  tandanya harus dicabut.
+    #  Bentuk transaksi yang membuat persamaan 1 tidak imbang. Sengaja tidak
+    #  ada di random_step; add_transaction harus menolaknya (atau, kalau
+    #  kelak diizinkan, membuatnya imbang).
     # ------------------------------------------------------------------ #
     def assert_imbang_atau_ditolak(self, symbol, transaction_type, amount, price):
         t = self.new_tracker()
@@ -152,17 +150,14 @@ class TestInvariantPembukuan(unittest.TestCase):
             return
         self.assert_buku_imbang(t)
 
-    @unittest.expectedFailure
     def test_celah_withdraw_coin_di_harga_bukan_avg(self):
         # Modal turun sebesar harga pasar, cost basis turun sebesar avg_entry.
         self.assert_imbang_atau_ditolak('AAA', 'WITHDRAW', 5.0, 20.0)
 
-    @unittest.expectedFailure
     def test_celah_buy_usdt_gaya_lama(self):
         # Kas bertambah tanpa tercatat sebagai modal maupun untung.
         self.assert_imbang_atau_ditolak('USDT', 'BUY', 100.0, 1.0)
 
-    @unittest.expectedFailure
     def test_celah_sell_usdt_gaya_lama(self):
         # Kas berkurang tanpa tercatat sebagai tarikan maupun rugi.
         self.assert_imbang_atau_ditolak('USDT', 'SELL', 100.0, 1.0)
