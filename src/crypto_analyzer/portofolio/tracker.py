@@ -107,6 +107,19 @@ class PortofolioTracker:
         """
         validate_transaction(symbol, transaction_type, amount, price)
 
+        # Dua bentuk ini membuat cost basis != modal disetor + realized PnL
+        # (tests/test_invariants.py). Hanya transaksi BARU yang ditolak: baris
+        # lama sejenis tetap bisa di-replay karena _replay tidak lewat sini.
+        if symbol == self.CASH_SYMBOL and transaction_type in ('BUY', 'SELL'):
+            raise ValidationError(
+                f"{transaction_type} {self.CASH_SYMBOL} tidak dicatat sebagai transaksi: "
+                f"leg kas dari trade coin sudah otomatis. Uang dari/ke luar -> "
+                f"DEPOSIT / WITHDRAW; selisih saldo -> record_loss / record_profit.")
+        if symbol != self.CASH_SYMBOL and transaction_type == 'WITHDRAW':
+            raise ValidationError(
+                f"WITHDRAW hanya untuk {self.CASH_SYMBOL}. Coin yang keluar dari "
+                f"portofolio dicatat sebagai SELL dengan settle_in_usdt=False.")
+
         # Cek saldo di sini, bukan cuma di RiskRules.evaluate_trade: add_transaction
         # dipanggil langsung dari notebook, jadi kalau cek hanya ada di jalur
         # disciplined_trade() seluruh lapisan disiplin bisa dilewati begitu saja.

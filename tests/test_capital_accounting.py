@@ -198,7 +198,12 @@ class TestReturnAtasModal(KasTestCase):
 
     def test_baseline_manual_mengaktifkan_return(self):
         # Pola era lama: kas masuk lewat 'BUY USDT' manual, tidak tercatat sebagai modal.
-        self.t.add_transaction('USDT', 'BUY', 100.0, 1.0)
+        # add_transaction kini menolak bentuk ini, jadi barisnya disuntikkan
+        # langsung seperti saat dimuat dari file riwayat lama.
+        lama = {'timestamp': '2026-01-01T00:00:00', 'symbol': 'USDT', 'type': 'BUY',
+                'amount': 100.0, 'price': 1.0, 'total': 100.0}
+        self.t._apply_transaction(self.t.portofolio, lama)
+        self.t.portofolio['transactions'].append(lama)
         self.t.add_transaction('SUI', 'BUY', 100.0, 1.0)
         self.t.set_capital_baseline(80.0, 'modal riwayat lama')
         v = self.value({'SUI': 1.0})
