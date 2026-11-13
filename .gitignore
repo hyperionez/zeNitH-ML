@@ -4,7 +4,7 @@ __pycache__/
 .pytest_cache/
 .env
 
-# DATA PRIBADI - tidak boleh pernah masuk repo (lihat CLAUDE.md).
+# DATA PRIBADI - tidak boleh pernah masuk repo.
 # Data asli tinggal di luar repo; pola di bawah hanya pagar kedua.
 portofolio*.json
 equity_curve*.json
