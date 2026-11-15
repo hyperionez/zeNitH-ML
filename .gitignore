@@ -3,6 +3,8 @@ __pycache__/
 *.egg-info/
 .pytest_cache/
 .env
+*.md
+!README.md
 
 # DATA PRIBADI - tidak boleh pernah masuk repo.
 # Data asli tinggal di luar repo; pola di bawah hanya pagar kedua.
