@@ -33,7 +33,10 @@ from uuid import UUID
 ZERO = Decimal(0)
 USD_PLACES = 8      # NUMERIC(28,8)
 QTY_PLACES = 18     # NUMERIC(28,18)
-TYPES = ('BUY', 'SELL', 'DEPOSIT', 'WITHDRAW', 'LOSS', 'PROFIT', 'REVERSAL')
+TYPES = ('BUY', 'SELL', 'DEPOSIT', 'WITHDRAW', 'LOSS', 'PROFIT', 'REVERSAL',
+         'FIAT_BUY', 'FIAT_SELL', 'AIRDROP', 'COIN_LOSS')
+POSITION_TYPES = ('BUY', 'SELL', 'FIAT_BUY', 'FIAT_SELL', 'AIRDROP', 'COIN_LOSS')
+NOTE_REQUIRED_TYPES = ('LOSS', 'PROFIT', 'REVERSAL', 'AIRDROP', 'COIN_LOSS')
 
 
 class LedgerError(ValueError):
@@ -98,7 +101,7 @@ def _positive(e, name, places):
 def _validate(e, by_seq, reversed_seqs):
     if e.type not in TYPES:
         raise LedgerError(f'#{e.seq}: type tidak dikenal {e.type!r}')
-    if e.type in ('LOSS', 'PROFIT', 'REVERSAL') and not (e.note and e.note.strip()):
+    if e.type in NOTE_REQUIRED_TYPES and not (e.note and e.note.strip()):
         raise LedgerError(f'#{e.seq}: {e.type} wajib punya note')
     if (e.type == 'REVERSAL') != (e.reverses_seq is not None):
         raise LedgerError(f'#{e.seq}: reverses_seq hanya (dan wajib) untuk REVERSAL')
@@ -114,7 +117,7 @@ def _validate(e, by_seq, reversed_seqs):
         return
 
     _positive(e, 'amount_usd', USD_PLACES)
-    if e.type in ('BUY', 'SELL'):
+    if e.type in POSITION_TYPES:
         if not e.asset:
             raise LedgerError(f'#{e.seq}: {e.type} wajib punya asset')
         _positive(e, 'quantity', QTY_PLACES)
@@ -123,6 +126,30 @@ def _validate(e, by_seq, reversed_seqs):
             raise LedgerError(f'#{e.seq}: fee_usd tidak sah {e.fee_usd!r}')
         if e.amount_usd != usd(Fraction(e.quantity) * Fraction(e.price_usd)):
             raise LedgerError(f'#{e.seq}: amount_usd tidak sama dengan qty x harga')
+        if e.type in ('AIRDROP', 'COIN_LOSS') and e.fee_usd != 0:
+            raise LedgerError(f'#{e.seq}: {e.type} tidak boleh punya fee')
+        if e.type == 'FIAT_SELL' and e.fee_usd > e.amount_usd:
+            raise LedgerError(f'#{e.seq}: fee_usd melebihi amount_usd')
+
+
+def _add_to_position(state, event):
+    position = state.positions.setdefault(event.asset, Position())
+    position.qty += event.quantity
+    position.cost += event.amount_usd
+
+
+def _release_from_position(state, event):
+    position = state.positions.get(event.asset)
+    if position is None or event.quantity > position.qty:
+        raise LedgerError(f'#{event.seq}: {event.type} {event.quantity} {event.asset}, '
+                          f'hanya {position.qty if position else 0} dipegang')
+    released_cost = position.cost if event.quantity == position.qty else usd(
+        Fraction(position.cost) * Fraction(event.quantity) / Fraction(position.qty))
+    position.qty -= event.quantity
+    position.cost -= released_cost
+    if position.qty == 0:
+        del state.positions[event.asset]
+    return released_cost
 
 
 def _apply(s, e):
@@ -139,25 +166,26 @@ def _apply(s, e):
         s.cash += e.amount_usd
         s.realized_pnl += e.amount_usd
     elif e.type == 'BUY':
-        p = s.positions.setdefault(e.asset, Position())
-        p.qty += e.quantity
-        p.cost += e.amount_usd
+        _add_to_position(s, e)
         s.cash -= e.amount_usd + e.fee_usd
         s.realized_pnl -= e.fee_usd
     elif e.type == 'SELL':
-        p = s.positions.get(e.asset)
-        if p is None or e.quantity > p.qty:
-            raise LedgerError(f'#{e.seq}: jual {e.quantity} {e.asset}, '
-                              f'hanya {p.qty if p else 0} dipegang')
-        # Jual habis melepas seluruh cost, supaya tidak ada sisa pembulatan.
-        released = p.cost if e.quantity == p.qty else usd(
-            Fraction(p.cost) * Fraction(e.quantity) / Fraction(p.qty))
-        p.qty -= e.quantity
-        p.cost -= released
-        if p.qty == 0:
-            del s.positions[e.asset]
+        released_cost = _release_from_position(s, e)
         s.cash += e.amount_usd - e.fee_usd
-        s.realized_pnl += e.amount_usd - released - e.fee_usd
+        s.realized_pnl += e.amount_usd - released_cost - e.fee_usd
+    elif e.type == 'FIAT_BUY':
+        _add_to_position(s, e)
+        s.capital += e.amount_usd + e.fee_usd
+        s.realized_pnl -= e.fee_usd
+    elif e.type == 'FIAT_SELL':
+        released_cost = _release_from_position(s, e)
+        s.capital -= e.amount_usd - e.fee_usd
+        s.realized_pnl += e.amount_usd - released_cost - e.fee_usd
+    elif e.type == 'AIRDROP':
+        _add_to_position(s, e)
+        s.realized_pnl += e.amount_usd
+    elif e.type == 'COIN_LOSS':
+        s.realized_pnl -= _release_from_position(s, e)
 
     if s.cash < 0:
         raise LedgerError(f'#{e.seq}: kas jadi minus ({s.cash})')

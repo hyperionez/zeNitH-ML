@@ -18,8 +18,9 @@ from crypto_analyzer.portofolio.tracker import PortofolioTracker
 SEEDS = range(40)
 # shortcut: dibaca dari folder BE di sebelah, dilewati kalau tidak ada (mis. CI);
 # ganti ke vendor/spec/ lewat sync-spec.sh begitu BE punya tag rilis (plan §3.1).
-SPEC_FIXTURES = os.path.join(os.path.dirname(__file__), '..', '..', 'portofolio-be',
-                             'spec', 'fixtures', 'ledger-v1.json')
+SPEC_FIXTURES_DIR = os.path.join(os.path.dirname(__file__), '..', '..', 'portofolio-be',
+                                 'spec', 'fixtures')
+V2_TYPES = ('FIAT_BUY', 'FIAT_SELL', 'AIRDROP', 'COIN_LOSS')
 
 
 class TestFixture(unittest.TestCase):
@@ -32,14 +33,24 @@ class TestFixture(unittest.TestCase):
         self.assertTrue(any(e['type'] == 'REVERSAL' for e in events))
         self.assertTrue(any(e['fee_usd'] != '0.00000000' for e in events))
         self.assertTrue(any(c['expected']['positions'] for c in valid))
-        for name, bad in fixtures._invalid_cases().items():
+        for event_type in V2_TYPES:
+            self.assertTrue(any(e['type'] == event_type for e in events), event_type)
+        invalid_cases = {**fixtures._invalid_cases(), **fixtures._v2_invalid_cases()}
+        for name, bad in invalid_cases.items():
             with self.subTest(name=name), self.assertRaises(LedgerError):
                 replay(bad)
 
-    @unittest.skipUnless(os.path.exists(SPEC_FIXTURES), 'spec BE tidak ada di sebelah repo ini')
+    def test_v2_memuat_semua_kasus_v1_tanpa_perubahan(self):
+        v1_cases = fixtures.build(1)['cases']
+        self.assertEqual(fixtures.build(2)['cases'][:len(v1_cases)], v1_cases)
+
     def test_sama_dengan_file_di_spec(self):
-        with open(SPEC_FIXTURES, encoding='utf-8') as f:
-            self.assertEqual(json.load(f), fixtures.build())
+        for version in (1, 2):
+            path = os.path.join(SPEC_FIXTURES_DIR, f'ledger-v{version}.json')
+            if not os.path.exists(path):
+                self.skipTest(f'{path} tidak ada di sebelah repo ini')
+            with self.subTest(version=version), open(path, encoding='utf-8') as f:
+                self.assertEqual(json.load(f), fixtures.build(version))
 
 
 class TestInvariantOracle(unittest.TestCase):
@@ -51,6 +62,15 @@ class TestInvariantOracle(unittest.TestCase):
                 for n in range(1, len(events) + 1):
                     s = replay(events[:n])
                     # == tanpa toleransi: Decimal, bukan float.
+                    self.assertEqual(s.cost_basis, s.capital + s.realized_pnl)
+                    self.assertGreaterEqual(s.cash, 0)
+
+    def test_buku_imbang_dengan_tipe_v2(self):
+        for seed in SEEDS:
+            with self.subTest(seed=seed):
+                events = random_history(seed, extras=True, v2_types=True)
+                for n in range(1, len(events) + 1):
+                    s = replay(events[:n])
                     self.assertEqual(s.cost_basis, s.capital + s.realized_pnl)
                     self.assertGreaterEqual(s.cash, 0)
 
@@ -143,6 +163,37 @@ class TestReversal(unittest.TestCase):
     def test_sasaran_harus_sudah_ada(self):
         with self.assertRaises(LedgerError):
             replay(self.BASE + [Event(4, 'REVERSAL', note='x', reverses_seq=9)])
+
+
+class TestTipeV2(unittest.TestCase):
+    def state_after(self, step):
+        return replay(fixtures._v2_example_history()[:step])
+
+    def test_fiat_buy_menambah_modal_bukan_mengurangi_kas(self):
+        s = self.state_after(2)
+        self.assertEqual(s.cash, D('100'))
+        self.assertEqual(s.capital, D('160.5'))
+        self.assertEqual(s.realized_pnl, D('-0.5'))
+        self.assertEqual(s.positions['AAA'].cost, D('60'))
+
+    def test_airdrop_diakui_sebagai_pendapatan_di_nilai_pasar(self):
+        s = self.state_after(3)
+        self.assertEqual(s.positions['BBB'].cost, D('8.75'))
+        self.assertEqual(s.realized_pnl, D('8.25'))
+
+    def test_fiat_sell_mengurangi_modal_dan_merealisasi_untung(self):
+        s = self.state_after(4)
+        self.assertEqual(s.cash, D('100'))
+        self.assertEqual(s.capital, D('130.75'))
+        self.assertEqual(s.realized_pnl, D('18'))
+        self.assertEqual(s.positions['AAA'].cost, D('40'))
+
+    def test_coin_loss_merugikan_sebesar_cost_yang_hilang(self):
+        s = self.state_after(6)
+        self.assertEqual(s.realized_pnl, D('-0.75'))
+        self.assertEqual(s.positions['AAA'].qty, D('1.5'))
+        self.assertNotIn('BBB', s.positions)
+        self.assertEqual(s.cost_basis, s.capital + s.realized_pnl)
 
 
 class TestRiwayatTidakSahDitolak(unittest.TestCase):
