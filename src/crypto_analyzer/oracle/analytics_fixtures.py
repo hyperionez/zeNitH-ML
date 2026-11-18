@@ -14,7 +14,8 @@ import sys
 
 import pandas as pd
 
-from ..analysis.portfolio_metrics import (PERIODS_PER_YEAR, _equity, concentration,
+from ..analysis.portfolio_metrics import (PERIODS_PER_YEAR, _equity,
+                                          _portfolio_variance_is_negligible, concentration,
                                           diversification_ratio, portfolio_returns,
                                           risk_contributions, risk_metrics)
 
@@ -107,6 +108,7 @@ def _portfolios():
         'all-zero-weights': (three_assets[:2], [0.0, 0.0]),
         'one-day': ([[0.02], [-0.01]], [0.5, 0.5]),
         'two-days': ([[0.02, -0.01], [-0.03, 0.04]], [0.5, 0.5]),
+        'near-zero-variance': ([[0.02, -0.04], [0.02, 0.16]], [0.7, 0.3]),
     }
 
 
@@ -129,9 +131,9 @@ def _frame(asset_returns, weights):
     return frame, pd.Series(weights, index=columns, dtype=float)
 
 
-def _portfolio_variance(asset_returns, weights):
+def _portfolio_variance_is_zero(asset_returns, weights):
     frame, w = _frame(asset_returns, weights)
-    return float(w @ frame.cov() @ w)
+    return _portfolio_variance_is_negligible(frame, w, float(w @ frame.cov() @ w))
 
 
 def _undefined_in_contract(function, inputs):
@@ -139,7 +141,7 @@ def _undefined_in_contract(function, inputs):
     if function == 'sharpe_ratio':
         return pd.Series(inputs['daily_returns'], dtype=float).std() == 0
     if function == 'risk_contributions':
-        return _portfolio_variance(inputs['asset_returns'], inputs['weights']) <= 0
+        return _portfolio_variance_is_zero(inputs['asset_returns'], inputs['weights'])
     if function in ('effective_position_count', 'largest_weight'):
         return not any(w > 0 for w in inputs['weights'])
     return False
