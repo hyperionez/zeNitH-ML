@@ -182,7 +182,6 @@ def risk_metrics(r: pd.Series, benchmark: pd.Series = None,
 
 def _portfolio_variance_is_negligible(asset_returns: pd.DataFrame, w: pd.Series,
                                       portfolio_variance: float) -> bool:
-    """Varians dianggap nol kalau <= VARIANCE_FLOOR_RATIO x (sum |w| x volatilitas aset)^2."""
     undiversified_volatility = float((w.abs() * asset_returns.std()).sum())
     return portfolio_variance <= VARIANCE_FLOOR_RATIO * undiversified_volatility ** 2
 
