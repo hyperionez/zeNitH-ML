@@ -1,7 +1,3 @@
-"""
-Test fixture analytics: deterministik dan sama dengan file di spec BE.
-Semua angka karangan. Tidak menyentuh jaringan maupun data asli.
-"""
 import json
 import os
 import unittest
