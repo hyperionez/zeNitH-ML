@@ -1,12 +1,3 @@
-"""
-Generator fixture analytics untuk differential test Rust (zeNitH-BE/spec/fixtures/).
-
-    uv run python -m crypto_analyzer.oracle.analytics_fixtures <path-keluaran.json>
-
-Tiap kasus = satu pemanggilan fungsi crate analytics + nilai yang diharapkan dari
-oracle portfolio_metrics (NaN menjadi null). Semua deret return dan bobot
-karangan dari seed tetap, jadi file bisa dibuat ulang persis sama.
-"""
 import json
 import math
 import random
@@ -137,7 +128,6 @@ def _portfolio_variance_is_zero(asset_returns, weights):
 
 
 def _undefined_in_contract(function, inputs):
-    """Oracle memberi 0 di empat titik ini, kontrak Rust memberi None."""
     if function == 'sharpe_ratio':
         return pd.Series(inputs['daily_returns'], dtype=float).std() == 0
     if function == 'risk_contributions':
