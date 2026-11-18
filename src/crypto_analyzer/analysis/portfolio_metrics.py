@@ -29,6 +29,7 @@ from ..data.fetcher import BinanceFetcher
 from . import returns
 
 PERIODS_PER_YEAR = 365          # crypto diperdagangkan setiap hari
+VARIANCE_FLOOR_RATIO = 1e-12
 COINGECKO_CHART_API = 'https://api.coingecko.com/api/v3/coins/{id}/market_chart'
 
 
@@ -179,6 +180,13 @@ def risk_metrics(r: pd.Series, benchmark: pd.Series = None,
     return m
 
 
+def _portfolio_variance_is_negligible(asset_returns: pd.DataFrame, w: pd.Series,
+                                      portfolio_variance: float) -> bool:
+    """Varians dianggap nol kalau <= VARIANCE_FLOOR_RATIO x (sum |w| x volatilitas aset)^2."""
+    undiversified_volatility = float((w.abs() * asset_returns.std()).sum())
+    return portfolio_variance <= VARIANCE_FLOOR_RATIO * undiversified_volatility ** 2
+
+
 def risk_contributions(asset_returns: pd.DataFrame, weights: pd.Series) -> pd.Series:
     """
     Porsi tiap posisi terhadap TOTAL risiko (varians) portofolio; jumlahnya 1.
@@ -189,7 +197,7 @@ def risk_contributions(asset_returns: pd.DataFrame, weights: pd.Series) -> pd.Se
     w = weights.reindex(asset_returns.columns).fillna(0)
     cov = asset_returns.cov()
     port_var = float(w @ cov @ w)
-    if port_var <= 0:
+    if _portfolio_variance_is_negligible(asset_returns, w, port_var):
         return pd.Series(0.0, index=w.index)
     return w * (cov @ w) / port_var
 
@@ -209,7 +217,9 @@ def diversification_ratio(asset_returns: pd.DataFrame, weights: pd.Series) -> fl
     """Rata-rata tertimbang volatilitas aset / volatilitas portofolio. 1 = tidak terdiversifikasi."""
     w = weights.reindex(asset_returns.columns).fillna(0)
     port_vol = portfolio_returns(asset_returns, w).std()
-    return float((w * asset_returns.std()).sum() / port_vol) if port_vol > 0 else np.nan
+    if _portfolio_variance_is_negligible(asset_returns, w, port_vol ** 2):
+        return np.nan
+    return float((w * asset_returns.std()).sum() / port_vol)
 
 
 # ------------------------------------------------------------------ #

@@ -89,6 +89,13 @@ class TestRiskMath(unittest.TestCase):
         # A cuma 20% bobot tapi volatilitasnya 5x B -> mendominasi risiko.
         self.assertGreater(rc['A'], rc['B'])
 
+    def test_varians_portofolio_nyaris_nol_dianggap_nol(self):
+        R = pd.DataFrame({'A': [0.02, -0.04], 'B': [0.02, 0.16]})
+        w = pd.Series({'A': 0.7, 'B': 0.3})
+        self.assertGreater(float(w @ R.cov() @ w), 0)
+        self.assertEqual(pm.risk_contributions(R, w).tolist(), [0.0, 0.0])
+        self.assertTrue(np.isnan(pm.diversification_ratio(R, w)))
+
     def test_konsentrasi(self):
         c = pm.concentration(pd.Series({'A': 0.5, 'B': 0.5}))
         self.assertAlmostEqual(c['hhi'], 0.5)
