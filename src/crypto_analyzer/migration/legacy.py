@@ -45,6 +45,8 @@ COIN_ROW_RULES = {
     ('PROFIT', None): ('AIRDROP', 'airdrop'),
 }
 PAIRED_RULES = {'BUY': ('BUY', 'old-paired-buy'), 'SELL': ('SELL', 'old-paired-sell')}
+MANUAL_PAIRED_RULES = {'BUY': ('BUY', 'manual-paired-buy'), 'SELL': ('SELL', 'manual-paired-sell')}
+DIFFERENCE_MODES = ('fee', 'coin_value')
 OPPOSITE_DIRECTION = {'BUY': 'SELL', 'SELL': 'BUY'}
 CASH_INFLOW_FIRST, TRADES_IN_ROW_ORDER, CASH_OUTFLOW_LAST = 0, 1, 2
 SAME_TIME_ORDER = {'DEPOSIT': CASH_INFLOW_FIRST, 'PROFIT': CASH_INFLOW_FIRST,
@@ -119,10 +121,31 @@ def is_pairable_cash_row(row):
     return row.is_cash and row.type in OPPOSITE_DIRECTION
 
 
-def pair_rows(rows):
-    unpaired_cash = [r for r in rows if is_pairable_cash_row(r)]
+def manual_pairs(rows, pairings):
+    by_id = {r.id: r for r in rows}
+    used, pairs = set(), {}
+    for pairing in pairings:
+        coin_id, cash_id, mode = pairing.get('coin_row'), pairing.get('cash_row'), pairing.get('difference')
+        label = f'pasangan manual #{coin_id}+#{cash_id}'
+        coin, cash = by_id.get(coin_id), by_id.get(cash_id)
+        if coin is None or cash is None:
+            raise MigrationError(f'{label}: baris tidak ada')
+        if not (is_pairable_coin_trade(coin) and is_pairable_cash_row(cash) and cash.is_old_era
+                and cash.type == OPPOSITE_DIRECTION[coin.type]):
+            raise MigrationError(f'{label}: harus BUY/SELL koin era lama dengan baris USDT arah sebaliknya')
+        if {coin_id, cash_id} & used:
+            raise MigrationError(f'{label}: baris sudah dipakai pasangan lain')
+        if mode not in DIFFERENCE_MODES:
+            raise MigrationError(f'{label}: difference harus salah satu dari {DIFFERENCE_MODES}')
+        used |= {coin_id, cash_id}
+        pairs[coin_id] = (cash, mode)
+    return pairs
+
+
+def pair_rows(rows, taken=frozenset()):
+    unpaired_cash = [r for r in rows if is_pairable_cash_row(r) and r.id not in taken]
     pairs = {}
-    for coin in filter(is_pairable_coin_trade, rows):
+    for coin in (r for r in rows if is_pairable_coin_trade(r) and r.id not in taken):
         candidates = [cash for cash in unpaired_cash
                       if cash.type == OPPOSITE_DIRECTION[coin.type]
                       and abs(cash.occurred_at - coin.occurred_at) <= PAIR_MAX_TIME_GAP
@@ -170,19 +193,39 @@ def paired_draft(coin, cash):
     return Draft(coin_event(event_type, coin, note_for(rule, [coin, cash])), rule, (coin.id, cash.id))
 
 
+def manual_paired_draft(coin, cash, mode):
+    event_type, rule = MANUAL_PAIRED_RULES[coin.type]
+    event = coin_event(event_type, coin, note_for(rule, [coin, cash]))
+    if mode == 'fee':
+        paid_over_value = usd(cash.value_usd) - event.amount_usd
+        fee = paid_over_value if coin.type == 'BUY' else -paid_over_value
+        if fee < 0:
+            raise MigrationError(f'pasangan manual #{coin.id}+#{cash.id}: '
+                                 'selisih USDT membuat fee negatif, pakai difference coin_value')
+        event = replace(event, fee_usd=fee)
+    return Draft(event, rule, (coin.id, cash.id))
+
+
 def old_era_order(draft):
     same_minute = draft.event.occurred_at.replace(second=0, microsecond=0)
     return same_minute, SAME_TIME_ORDER.get(draft.event.type, TRADES_IN_ROW_ORDER), draft.rows[0]
 
 
-def convert(rows):
-    pairs = pair_rows(rows)
-    paired_cash_ids = {cash.id for cash in pairs.values()}
+def convert(rows, pairings=()):
+    manual = manual_pairs(rows, pairings)
+    manual_cash_ids = {cash.id for cash, _ in manual.values()}
+    pairs = pair_rows(rows, set(manual) | manual_cash_ids)
+    paired_cash_ids = {cash.id for cash in pairs.values()} | manual_cash_ids
     old_era, new_era = [], []
     for row in rows:
         if row.id in paired_cash_ids:
             continue
-        draft = paired_draft(row, pairs[row.id]) if row.id in pairs else single_row_draft(row)
+        if row.id in manual:
+            draft = manual_paired_draft(row, *manual[row.id])
+        elif row.id in pairs:
+            draft = paired_draft(row, pairs[row.id])
+        else:
+            draft = single_row_draft(row)
         (old_era if row.is_old_era else new_era).append(draft)
     return sorted(old_era, key=old_era_order), new_era
 
@@ -257,8 +300,10 @@ def compare(replayed, book_value, tolerance, expected_difference=ZERO):
             'match': abs(replayed + expected_difference - book_value) <= tolerance}
 
 
-def build_report(rows, drafts, state, book, cash_gap, decision, correction_count, dust_adjusted):
+def build_report(rows, drafts, state, book, cash_gap, decision, correction_count, dust_adjusted,
+                 manual_pairing_count=0):
     left_out = cash_gap if decision == 'reject' else ZERO
+    manual_fees = sum((d.event.fee_usd for d in drafts if d.rule.startswith('manual-paired')), ZERO)
     rules = {}
     for draft in drafts:
         counts = rules.setdefault(draft.rule, {'events': 0, 'rows': 0})
@@ -279,8 +324,8 @@ def build_report(rows, drafts, state, book, cash_gap, decision, correction_count
         'cash': {**compare(state.cash, book_cash(book), MATCH_TOLERANCE_USD, left_out),
                  'expected_difference': format(left_out, 'f')},
         'realized_pnl_excluding_reconciliation': compare(
-            state.realized_pnl - (cash_gap - left_out), to_decimal(book.get('realized_pnl_total', 0)),
-            MATCH_TOLERANCE_USD),
+            state.realized_pnl - (cash_gap - left_out) + manual_fees,
+            to_decimal(book.get('realized_pnl_total', 0)), MATCH_TOLERANCE_USD),
     }
     mismatches = ([name for name, check in totals.items() if not check['match']]
                   + [f'{asset}.{field}' for asset, checks in positions.items()
@@ -293,6 +338,8 @@ def build_report(rows, drafts, state, book, cash_gap, decision, correction_count
         'reconciliation_cash_effect_usd': format(cash_gap, 'f'),
         'reconciliation_decision': decision,
         'corrections': correction_count,
+        'manual_pairings': manual_pairing_count,
+        'manual_pair_fees_usd': format(manual_fees, 'f'),
         'capital': {
             'replay': format(state.capital, 'f'),
             'capital_baseline': None if baseline is None else format(to_decimal(baseline['amount']), 'f'),
@@ -321,16 +368,17 @@ def to_contract(drafts):
             for e in finalize(drafts)]
 
 
-def migrate(book, corrections=(), reconciliation: Literal['accept', 'reject'] | None = None):
+def migrate(book, corrections=(), reconciliation: Literal['accept', 'reject'] | None = None,
+            pairings=()):
     rows = parse_book(book)
-    old_era, new_era = convert(rows)
+    old_era, new_era = convert(rows, pairings)
     dust_adjusted = settle_dust_sells(old_era + new_era)
     drafts, cash_gap = reconcile(old_era, new_era, book, reconciliation)
     state_before_corrections = replay_drafts(drafts)
     final = apply_corrections(drafts, corrections)
     replay_drafts(final)
     report = build_report(rows, final, state_before_corrections, book, cash_gap,
-                          reconciliation, len(corrections), dust_adjusted)
+                          reconciliation, len(corrections), dust_adjusted, len(pairings))
     return (None if reconciliation is None else to_contract(final)), report
 
 
@@ -351,11 +399,13 @@ def main(argv=None):
     parser.add_argument('output_dir')
     parser.add_argument('--corrections')
     parser.add_argument('--reconciliation', choices=('accept', 'reject'))
+    parser.add_argument('--pairings')
     args = parser.parse_args(argv)
 
     corrections = read_json(args.corrections) if args.corrections else []
+    pairings = read_json(args.pairings) if args.pairings else []
     try:
-        events, report = migrate(read_json(args.book), corrections, args.reconciliation)
+        events, report = migrate(read_json(args.book), corrections, args.reconciliation, pairings)
     except MigrationError as error:
         print(error)
         return 1

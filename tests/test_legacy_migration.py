@@ -90,18 +90,19 @@ def read_json_or_none(path):
         return json.load(f)
 
 
-def run_cli(book, *flags, corrections=None):
+def run_cli(book, *flags, corrections=None, pairings=None):
     with tempfile.TemporaryDirectory() as folder:
         book_path = os.path.join(folder, 'portofolio.json')
         out_dir = os.path.join(folder, 'out')
         with open(book_path, 'w', encoding='utf-8') as f:
             json.dump(book, f)
         argv = [book_path, out_dir, *flags]
-        if corrections is not None:
-            corrections_path = os.path.join(folder, 'corrections.json')
-            with open(corrections_path, 'w', encoding='utf-8') as f:
-                json.dump(corrections, f)
-            argv += ['--corrections', corrections_path]
+        for name, content in (('corrections', corrections), ('pairings', pairings)):
+            if content is not None:
+                path = os.path.join(folder, f'{name}.json')
+                with open(path, 'w', encoding='utf-8') as f:
+                    json.dump(content, f)
+                argv += [f'--{name}', path]
         stdout = io.StringIO()
         with redirect_stdout(stdout):
             code = legacy.main(argv)
@@ -199,6 +200,111 @@ class TestOldEraPairing(unittest.TestCase):
             row('USDT', 'SELL', 100.0, 1.0, NEW),
         ]))
         self.assertEqual(types(events), ['DEPOSIT', 'BUY'])
+
+
+OLD_PLUS_THREE_DAYS = '2026-08-14T10:11:00'
+
+
+def pairing(coin_row, cash_row, difference):
+    return {'coin_row': coin_row, 'cash_row': cash_row, 'difference': difference}
+
+
+def manual_sell_rows(usdt_received):
+    return [
+        row('USDT', 'BUY', 1000.0, 1.0),
+        row('AAA', 'BUY', 10.0, 10.0),
+        row('USDT', 'SELL', 100.0, 1.0),
+        row('AAA', 'SELL', 4.0, 15.0, OLD_PLUS_ONE_DAY),
+        row('USDT', 'BUY', usdt_received, 1.0, OLD_PLUS_ONE_DAY),
+    ]
+
+
+def late_cash_rows(usdt_paid):
+    return [
+        row('USDT', 'BUY', 1000.0, 1.0),
+        row('AAA', 'BUY', 10.0, 10.0),
+        row('USDT', 'SELL', usdt_paid, 1.0, OLD_PLUS_THREE_DAYS),
+    ]
+
+
+class TestManualPairing(unittest.TestCase):
+    def test_pair_beyond_time_limit_is_one_buy_dated_at_the_coin_row(self):
+        events, report = migrate(legacy_book(late_cash_rows(100.0)), reconciliation='accept',
+                                 pairings=[pairing(1, 2, 'coin_value')])
+        self.assertEqual(types(events), ['DEPOSIT', 'BUY'])
+        buy = events[1]
+        self.assertEqual(buy['occurred_at'], '2026-08-11T03:11:00Z')
+        self.assertEqual(buy['note'], 'manual-paired-buy #1+2')
+        self.assertEqual((D(buy['amount_usd']), D(buy['fee_usd'])), (D('100'), D('0')))
+        self.assertEqual(report['manual_pairings'], 1)
+        self.assertEqual(report['rules']['manual-paired-buy'], {'events': 1, 'rows': 2})
+        self.assertNotIn('old-usdt-withdraw', report['rules'])
+        self.assertTrue(report['matches'], report['mismatches'])
+
+    def test_fee_mode_sell_moves_exactly_the_usdt_value(self):
+        book = legacy_book(manual_sell_rows(58.0))
+        events, report = migrate(book, reconciliation='accept', pairings=[pairing(3, 4, 'fee')])
+        self.assertEqual(types(events), ['DEPOSIT', 'BUY', 'SELL'])
+        sell = events[2]
+        self.assertEqual(sell['note'], 'manual-paired-sell #3+4')
+        self.assertEqual((D(sell['amount_usd']), D(sell['fee_usd'])), (D('60'), D('2')))
+        state = replay(to_oracle(events))
+        self.assertEqual(state.cash, D('958'))
+        self.assertEqual(state.cash, D(str(book['holdings']['USDT']['amount'])))
+        self.assertEqual((state.positions['AAA'].qty, state.positions['AAA'].cost), (D('6'), D('60')))
+        self.assertEqual(report['rules']['manual-paired-sell'], {'events': 1, 'rows': 2})
+        self.assertEqual(D(report['manual_pair_fees_usd']), D('2'))
+        self.assertEqual(D(report['reconciliation_cash_effect_usd']), D('0'))
+        self.assertNotIn(RECONCILIATION_NOTE, notes(events))
+        self.assertEqual(report['mismatches'], [])
+
+    def test_fee_mode_buy_charges_the_extra_usdt_paid(self):
+        events, report = migrate(legacy_book(late_cash_rows(103.0)), reconciliation='accept',
+                                 pairings=[pairing(1, 2, 'fee')])
+        self.assertEqual(types(events), ['DEPOSIT', 'BUY'])
+        self.assertEqual((D(events[1]['amount_usd']), D(events[1]['fee_usd'])), (D('100'), D('3')))
+        self.assertEqual(replay(to_oracle(events)).cash, D('897'))
+        self.assertEqual(D(report['manual_pair_fees_usd']), D('3'))
+        self.assertEqual(report['mismatches'], [])
+
+    def test_coin_value_mode_sends_the_gap_to_reconciliation(self):
+        events, report = migrate(legacy_book(late_cash_rows(103.0)), reconciliation='accept',
+                                 pairings=[pairing(1, 2, 'coin_value')])
+        self.assertEqual(types(events), ['DEPOSIT', 'BUY', 'LOSS'])
+        self.assertEqual((D(events[1]['amount_usd']), D(events[1]['fee_usd'])), (D('100'), D('0')))
+        self.assertEqual(events[2]['note'], RECONCILIATION_NOTE)
+        self.assertEqual(D(report['reconciliation_cash_effect_usd']), D('-3'))
+        self.assertEqual(D(report['manual_pair_fees_usd']), D('0'))
+        self.assertEqual(report['mismatches'], [])
+
+    def test_fee_cannot_be_negative(self):
+        cases = {
+            'sell received more than coin value': (manual_sell_rows(62.0), pairing(3, 4, 'fee'), r'#3\+#4'),
+            'buy paid less than coin value': (late_cash_rows(97.0), pairing(1, 2, 'fee'), r'#1\+#2'),
+        }
+        for name, (rows, manual, ids) in cases.items():
+            with self.subTest(name), self.assertRaisesRegex(MigrationError, ids) as raised:
+                migrate(legacy_book(rows), pairings=[manual])
+            self.assertNotIn('62', str(raised.exception))
+            self.assertNotIn('97', str(raised.exception))
+
+    def test_invalid_pairings_name_the_rows(self):
+        book = legacy_book(late_cash_rows(100.0) + [
+            row('USDT', 'BUY', 50.0, 1.0, OLD_PLUS_THREE_DAYS),
+            row('AAA', 'BUY', 1.0, 10.0, NEW, settle=True),
+            row('BBB', 'BUY', 2.0, 25.0),
+        ])
+        cases = {
+            'missing row': ([pairing(99, 2, 'fee')], r'#99\+#2'),
+            'same direction': ([pairing(1, 3, 'fee')], r'#1\+#3'),
+            'coin row is cash': ([pairing(3, 2, 'fee')], r'#3\+#2'),
+            'new era row': ([pairing(4, 2, 'coin_value')], r'#4\+#2'),
+            'row reused': ([pairing(1, 2, 'coin_value'), pairing(5, 2, 'coin_value')], r'#5\+#2'),
+            'unknown mode': ([pairing(1, 2, 'split')], r'#1\+#2'),
+        }
+        for name, (pairings, ids) in cases.items():
+            with self.subTest(name), self.assertRaisesRegex(MigrationError, ids):
+                migrate(book, pairings=pairings)
 
 
 class TestNewEra(unittest.TestCase):
@@ -416,6 +522,28 @@ class TestCli(unittest.TestCase):
         self.assertIn('new-buy', printed)
         self.assertIn('[3]', printed)
         for amount in ('1000', '99.5', '0.5', '900', '0.25'):
+            self.assertNotIn(amount, printed)
+
+    def test_pairings_file_is_applied_and_prints_no_amounts(self):
+        code, printed, events, report = run_cli(legacy_book(manual_sell_rows(58.0)),
+                                                '--reconciliation', 'accept',
+                                                pairings=[pairing(3, 4, 'fee')])
+        self.assertEqual(code, 0)
+        self.assertEqual(types(events), ['DEPOSIT', 'BUY', 'SELL'])
+        self.assertEqual(report['manual_pairings'], 1)
+        self.assertTrue(report['matches'], report['mismatches'])
+        self.assertIn('manual-paired-sell', printed)
+        for amount in ('1000', '958', '58', '60'):
+            self.assertNotIn(amount, printed)
+
+    def test_invalid_pairings_file_fails_without_amounts(self):
+        code, printed, events, _ = run_cli(legacy_book(manual_sell_rows(62.0)),
+                                           '--reconciliation', 'accept',
+                                           pairings=[pairing(3, 4, 'fee')])
+        self.assertNotEqual(code, 0)
+        self.assertIsNone(events)
+        self.assertIn('#3+#4', printed)
+        for amount in ('62', '60', '1000'):
             self.assertNotIn(amount, printed)
 
 
