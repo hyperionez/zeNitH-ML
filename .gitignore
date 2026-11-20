@@ -15,5 +15,8 @@ reports/
 collected_data/
 historical_folder/
 *.log
+legacy-events.json
+migration-report.json
+migration-out/
 # Notebook menyimpan output sel, termasuk saldo dan total aset.
 *.ipynb
