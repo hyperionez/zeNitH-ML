@@ -5,7 +5,7 @@ import os
 import re
 import tempfile
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from datetime import datetime
 from decimal import Decimal as D
 
@@ -103,12 +103,12 @@ def run_cli(book, *flags, corrections=None, pairings=None):
                 with open(path, 'w', encoding='utf-8') as f:
                     json.dump(content, f)
                 argv += [f'--{name}', path]
-        stdout = io.StringIO()
-        with redirect_stdout(stdout):
+        printed = io.StringIO()
+        with redirect_stdout(printed), redirect_stderr(printed):
             code = legacy.main(argv)
         events = read_json_or_none(os.path.join(out_dir, 'legacy-events.json'))
         report = read_json_or_none(os.path.join(out_dir, 'migration-report.json'))
-    return code, stdout.getvalue(), events, report
+    return code, printed.getvalue(), events, report
 
 
 def mixed_rows():
