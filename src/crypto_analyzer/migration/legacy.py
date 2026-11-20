@@ -3,9 +3,10 @@ import json
 import os
 import re
 import sys
+import tempfile
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from fractions import Fraction
 from typing import Literal
 
@@ -274,9 +275,31 @@ def reconcile(old_era, new_era, book, decision):
     cash_gap = cash_gap_against_book(old_era + new_era, book)
     if cash_gap == 0 or decision == 'reject':
         return old_era + new_era, cash_gap
+    if not old_era + new_era:
+        raise MigrationError('buku kosong tapi kas tidak nol')
     anchor = (old_era[-1] if old_era else new_era[0]).event.occurred_at
     event = cash_event('PROFIT' if cash_gap > 0 else 'LOSS', abs(cash_gap), RECONCILIATION_NOTE, anchor)
     return old_era + [Draft(event, 'reconciliation', ())] + new_era, cash_gap
+
+
+def validate_corrections(corrections, rows):
+    if not isinstance(corrections, (list, tuple)):
+        raise MigrationError('koreksi harus berupa daftar')
+    row_ids = {r.id for r in rows}
+    for position, correction in enumerate(corrections, start=1):
+        label = f'koreksi ke-{position}'
+        if not isinstance(correction, dict) or not {'row', 'amount_usd'} <= correction.keys():
+            raise MigrationError(f'{label}: wajib punya row dan amount_usd')
+        row_id = correction['row']
+        if isinstance(row_id, bool) or not isinstance(row_id, int) or row_id not in row_ids:
+            raise MigrationError(f'{label}: row harus nomor baris lama yang ada')
+        try:
+            amount = to_decimal(correction['amount_usd'])
+            valid_amount = amount.is_finite() and amount > 0 and amount == round(amount, USD_PLACES)
+        except InvalidOperation:
+            valid_amount = False
+        if not valid_amount:
+            raise MigrationError(f'{label}: amount_usd harus positif dengan paling banyak {USD_PLACES} desimal')
 
 
 def apply_corrections(drafts, corrections):
@@ -371,6 +394,7 @@ def to_contract(drafts):
 def migrate(book, corrections=(), reconciliation: Literal['accept', 'reject'] | None = None,
             pairings=()):
     rows = parse_book(book)
+    validate_corrections(corrections, rows)
     old_era, new_era = convert(rows, pairings)
     dust_adjusted = settle_dust_sells(old_era + new_era)
     drafts, cash_gap = reconcile(old_era, new_era, book, reconciliation)
@@ -388,9 +412,19 @@ def read_json(path):
 
 
 def write_json(path, data):
-    with open(path, 'w', encoding='utf-8', newline='\n') as f:
-        json.dump(data, f, ensure_ascii=False, indent=1)
-        f.write('\n')
+    descriptor, temporary_path = tempfile.mkstemp(dir=os.path.dirname(path) or '.',
+                                                  prefix=f'.{os.path.basename(path)}.', suffix='.tmp')
+    try:
+        with os.fdopen(descriptor, 'w', encoding='utf-8', newline='\n') as f:
+            json.dump(data, f, ensure_ascii=False, indent=1)
+            f.write('\n')
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(temporary_path, path)
+    except BaseException:
+        if os.path.exists(temporary_path):
+            os.remove(temporary_path)
+        raise
 
 
 def main(argv=None):
@@ -401,19 +435,29 @@ def main(argv=None):
     parser.add_argument('--reconciliation', choices=('accept', 'reject'))
     parser.add_argument('--pairings')
     args = parser.parse_args(argv)
+    try:
+        return run(args)
+    except MigrationError as error:
+        print(error, file=sys.stderr)
+    except OSError as error:
+        print(f'gagal membaca atau menulis berkas ({type(error).__name__})', file=sys.stderr)
+    except (json.JSONDecodeError, KeyError, ValueError, InvalidOperation, RecursionError) as error:
+        print(f'masukan tidak sah ({type(error).__name__})', file=sys.stderr)
+    return 1
 
+
+def run(args):
     corrections = read_json(args.corrections) if args.corrections else []
     pairings = read_json(args.pairings) if args.pairings else []
-    try:
-        events, report = migrate(read_json(args.book), corrections, args.reconciliation, pairings)
-    except MigrationError as error:
-        print(error)
-        return 1
+    events, report = migrate(read_json(args.book), corrections, args.reconciliation, pairings)
 
+    outputs = ([] if events is None else [(EVENTS_FILE, events)]) + [(REPORT_FILE, report)]
+    paths = [(os.path.join(args.output_dir, name), data) for name, data in outputs]
+    if any(os.path.islink(path) for path, _ in paths):
+        raise MigrationError('berkas keluaran adalah symlink, tidak ditulis')
     os.makedirs(args.output_dir, exist_ok=True)
-    write_json(os.path.join(args.output_dir, REPORT_FILE), report)
-    if events is not None:
-        write_json(os.path.join(args.output_dir, EVENTS_FILE), events)
+    for path, data in paths:
+        write_json(path, data)
     for rule, counts in report['rules'].items():
         print(f"{rule:<20}{counts['rows']:>6} baris{counts['events']:>6} event")
     print('cocok dengan buku lama' if report['matches']
