@@ -26,6 +26,7 @@ MATCH_TOLERANCE_USD = Decimal('0.01')
 RECONCILIATION_NOTE = 'selisih rekonsiliasi era lama'
 EVENTS_FILE = 'legacy-events.json'
 REPORT_FILE = 'migration-report.json'
+MAX_BOOK_BYTES = 50 * 1024 * 1024
 
 CASH_ROW_RULES = {
     'DEPOSIT': ('DEPOSIT', 'deposit'),
@@ -119,7 +120,7 @@ def is_pairable_coin_trade(row):
 
 
 def is_pairable_cash_row(row):
-    return row.is_cash and row.type in OPPOSITE_DIRECTION
+    return row.is_old_era and row.is_cash and row.type in OPPOSITE_DIRECTION
 
 
 def manual_pairs(rows, pairings):
@@ -131,7 +132,7 @@ def manual_pairs(rows, pairings):
         coin, cash = by_id.get(coin_id), by_id.get(cash_id)
         if coin is None or cash is None:
             raise MigrationError(f'{label}: baris tidak ada')
-        if not (is_pairable_coin_trade(coin) and is_pairable_cash_row(cash) and cash.is_old_era
+        if not (is_pairable_coin_trade(coin) and is_pairable_cash_row(cash)
                 and cash.type == OPPOSITE_DIRECTION[coin.type]):
             raise MigrationError(f'{label}: harus BUY/SELL koin era lama dengan baris USDT arah sebaliknya')
         if {coin_id, cash_id} & used:
@@ -411,13 +412,21 @@ def read_json(path):
         return json.load(f, parse_float=Decimal)
 
 
-def write_json(path, data):
+def render_json(data):
+    return (json.dumps(data, ensure_ascii=False, indent=1) + '\n').encode('utf-8')
+
+
+def read_bytes(path):
+    with open(path, 'rb') as f:
+        return f.read()
+
+
+def write_atomically(path, content):
     descriptor, temporary_path = tempfile.mkstemp(dir=os.path.dirname(path) or '.',
                                                   prefix=f'.{os.path.basename(path)}.', suffix='.tmp')
     try:
-        with os.fdopen(descriptor, 'w', encoding='utf-8', newline='\n') as f:
-            json.dump(data, f, ensure_ascii=False, indent=1)
-            f.write('\n')
+        with os.fdopen(descriptor, 'wb') as f:
+            f.write(content)
             f.flush()
             os.fsync(f.fileno())
         os.replace(temporary_path, path)
@@ -449,15 +458,22 @@ def main(argv=None):
 def run(args):
     corrections = read_json(args.corrections) if args.corrections else []
     pairings = read_json(args.pairings) if args.pairings else []
+    if os.path.getsize(args.book) > MAX_BOOK_BYTES:
+        raise MigrationError('berkas buku lebih dari 50 MB, tidak dibaca')
     events, report = migrate(read_json(args.book), corrections, args.reconciliation, pairings)
 
     outputs = ([] if events is None else [(EVENTS_FILE, events)]) + [(REPORT_FILE, report)]
-    paths = [(os.path.join(args.output_dir, name), data) for name, data in outputs]
-    if any(os.path.islink(path) for path, _ in paths):
+    contents = {name: render_json(data) for name, data in outputs}
+    paths = {name: os.path.join(args.output_dir, name) for name in (EVENTS_FILE, REPORT_FILE)}
+    if any(os.path.islink(path) for path in paths.values()):
         raise MigrationError('berkas keluaran adalah symlink, tidak ditulis')
+    existing = {name: read_bytes(path) for name, path in paths.items() if os.path.exists(path)}
+    if any(contents.get(name) != content for name, content in existing.items()):
+        raise MigrationError('folder output berisi hasil run lain yang berbeda; pilih folder output lain')
     os.makedirs(args.output_dir, exist_ok=True)
-    for path, data in paths:
-        write_json(path, data)
+    for name, content in contents.items():
+        if name not in existing:
+            write_atomically(paths[name], content)
     for rule, counts in report['rules'].items():
         print(f"{rule:<20}{counts['rows']:>6} baris{counts['events']:>6} event")
     print('cocok dengan buku lama' if report['matches']
