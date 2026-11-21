@@ -213,9 +213,12 @@ class TestPairRowsPins(unittest.TestCase):
                 rows = [legacy_row(0, 'AAA', coin_type, '4', '25'), legacy_row(1, 'USDT', coin_type, '100')]
                 self.assertEqual(pair_rows(rows), {})
 
-    def test_mixed_era_old_coin_takes_new_era_usdt_row_current_behaviour_under_review(self):
-        rows = [legacy_row(0, 'AAA', 'BUY', '4', '25'), legacy_row(1, 'USDT', 'SELL', '100', settle=False)]
-        self.assertEqual(pair_rows(rows), {0: rows[1]})
+    def test_old_coin_never_pairs_with_a_new_era_usdt_row(self):
+        for settle in (False, True):
+            with self.subTest(settle=settle):
+                rows = [legacy_row(0, 'AAA', 'BUY', '4', '25'),
+                        legacy_row(1, 'USDT', 'SELL', '100', settle=settle)]
+                self.assertEqual(pair_rows(rows), {})
 
 
 def manual_pairing_rows():
@@ -578,6 +581,62 @@ class TestCliErrors(unittest.TestCase):
                 f.write(VALID_BOOK_TEXT)
             self.assert_clean_failure(*run_main([book_path, out_dir, '--reconciliation', 'accept']))
             self.assertEqual(os.listdir(out_dir), ['legacy-events.json'])
+
+    def test_book_over_the_size_cap_is_refused_before_reading(self):
+        with tempfile.TemporaryDirectory() as folder:
+            book_path = os.path.join(folder, 'book.json')
+            with open(book_path, 'wb') as f:
+                f.truncate(legacy.MAX_BOOK_BYTES + 1)
+            code, stdout, stderr = run_main([book_path, os.path.join(folder, 'out'), '--reconciliation', 'accept'])
+            self.assert_clean_failure(code, stdout, stderr)
+            self.assertIn('50 MB', stderr)
+            self.assertFalse(os.path.exists(os.path.join(folder, 'out')))
+
+
+def snapshot(folder):
+    files = {}
+    for name in sorted(os.listdir(folder)):
+        path = os.path.join(folder, name)
+        with open(path, 'rb') as f:
+            files[name] = (f.read(), os.stat(path).st_mtime_ns)
+    return files
+
+
+class TestOutputGuard(unittest.TestCase):
+    def setUp(self):
+        self.folder = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.folder)
+        self.out_dir = os.path.join(self.folder, 'out')
+        self.book_path = self.write_book('book.json', VALID_BOOK_TEXT)
+        code, _, _ = run_main([self.book_path, self.out_dir, '--reconciliation', 'accept'])
+        self.assertEqual(code, 0)
+
+    def write_book(self, name, text):
+        path = os.path.join(self.folder, name)
+        with open(path, 'w', encoding='utf-8') as f:
+            f.write(text)
+        return path
+
+    def assert_refused_without_changes(self, argv):
+        before = snapshot(self.out_dir)
+        code, stdout, stderr = run_main(argv)
+        self.assertEqual((code, stdout), (1, ''))
+        self.assertIn('folder output berisi hasil run lain yang berbeda', stderr)
+        self.assertEqual(snapshot(self.out_dir), before)
+
+    def test_identical_rerun_succeeds_without_touching_the_files(self):
+        before = snapshot(self.out_dir)
+        code, _, stderr = run_main([self.book_path, self.out_dir, '--reconciliation', 'accept'])
+        self.assertEqual((code, stderr), (0, ''))
+        self.assertEqual(snapshot(self.out_dir), before)
+
+    def test_differing_rerun_is_refused_and_leaves_the_files_alone(self):
+        other_book = self.write_book('other.json', VALID_BOOK_TEXT.replace('4321.75', '1234.5'))
+        self.assert_refused_without_changes([other_book, self.out_dir, '--reconciliation', 'accept'])
+
+    def test_run_without_decision_next_to_existing_events_is_refused(self):
+        os.remove(os.path.join(self.out_dir, 'migration-report.json'))
+        self.assert_refused_without_changes([self.book_path, self.out_dir])
 
 
 if __name__ == '__main__':
