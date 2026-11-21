@@ -101,6 +101,26 @@ class TestRiskMath(unittest.TestCase):
         self.assertAlmostEqual(c['hhi'], 0.5)
         self.assertAlmostEqual(c['effective_positions'], 2.0)
 
+    def test_concentration_normalizes_positive_weights_and_ignores_the_rest(self):
+        cases = {
+            'single above one': ([2.0], 1.0, 1.0),
+            'three to one': ([3.0, 1.0], 0.625, 0.75),
+            'equal below one': ([0.2, 0.2], 0.5, 0.5),
+            'short ignored': ([3.0, 1.0, -2.0, 0.0], 0.625, 0.75),
+        }
+        for name, (weights, hhi, largest) in cases.items():
+            with self.subTest(name):
+                c = pm.concentration(pd.Series(weights, dtype=float))
+                self.assertAlmostEqual(c['hhi'], hhi)
+                self.assertAlmostEqual(c['effective_positions'], 1 / hhi)
+                self.assertAlmostEqual(c['largest_weight'], largest)
+
+    def test_concentration_without_positive_weight_is_zero(self):
+        for weights in ([], [0.0, 0.0], [-0.5, -0.5]):
+            with self.subTest(weights=weights):
+                c = pm.concentration(pd.Series(weights, dtype=float))
+                self.assertEqual((c['hhi'], c['effective_positions'], c['largest_weight']), (0, 0, 0))
+
 
 class TestAnalyzePortfolio(unittest.TestCase):
     def test_coin_tanpa_history_dikeluarkan_dan_bobot_dinormalisasi(self):
