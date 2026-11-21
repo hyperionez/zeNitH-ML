@@ -10,7 +10,7 @@ from ..analysis.portfolio_metrics import (PERIODS_PER_YEAR, _equity,
                                           diversification_ratio, portfolio_returns,
                                           risk_contributions, risk_metrics)
 
-ANALYTICS_VERSION = 1
+ANALYTICS_VERSION = 2
 RISK_FREE_RATE = 0.04
 RISK_FREE_FUNCTIONS = ('sharpe_ratio', 'sortino_ratio', 'jensen_alpha', 'treynor_ratio')
 SINGLE_SERIES_METRICS = {
@@ -103,7 +103,23 @@ def _portfolios():
     }
 
 
-def _weight_sets():
+def _concentration_v1(weights):
+    w = weights[weights > 0]
+    hhi = float((w ** 2).sum())
+    return {'hhi': hhi, 'effective_positions': 1 / hhi if hhi > 0 else 0,
+            'largest_weight': float(w.max()) if len(w) else 0}
+
+
+CONCENTRATION_ORACLES = {1: _concentration_v1, 2: concentration}
+
+
+def _weight_sets(version):
+    unnormalized = {
+        'unnormalized-single': [2.0],
+        'unnormalized-three-to-one': [3.0, 1.0],
+        'unnormalized-below-one': [0.2, 0.2],
+        'unnormalized-with-short': [2.0, 1.0, -1.0],
+    } if version >= 2 else {}
     return {
         'three-positions': [0.5, 0.3, 0.2],
         'single-position': [1.0],
@@ -113,6 +129,7 @@ def _weight_sets():
         'all-zero': [0.0, 0.0],
         'all-negative': [-0.5, -0.5],
         'empty': [],
+        **unnormalized,
     }
 
 
@@ -127,12 +144,14 @@ def _portfolio_variance_is_zero(asset_returns, weights):
     return _portfolio_variance_is_negligible(frame, w, float(w @ frame.cov() @ w))
 
 
-def _undefined_in_contract(function, inputs):
+def _undefined_in_contract(function, inputs, version):
+    if function == 'herfindahl_index' and version < 2:
+        return False
     if function == 'sharpe_ratio':
         return pd.Series(inputs['daily_returns'], dtype=float).std() == 0
     if function == 'risk_contributions':
         return _portfolio_variance_is_zero(inputs['asset_returns'], inputs['weights'])
-    if function in ('effective_position_count', 'largest_weight'):
+    if function in ('herfindahl_index', 'effective_position_count', 'largest_weight'):
         return not any(w > 0 for w in inputs['weights'])
     return False
 
@@ -148,8 +167,9 @@ def _json(value):
     return value
 
 
-def _case(name, function, inputs, oracle_value):
-    expected = None if _undefined_in_contract(function, inputs) else _json(oracle_value)
+def _case(name, function, inputs, oracle_value, version=ANALYTICS_VERSION):
+    expected = (None if _undefined_in_contract(function, inputs, version)
+                else _json(oracle_value))
     return {'name': f'{name}/{function}', 'function': function, 'inputs': inputs,
             'expected': expected}
 
@@ -207,23 +227,24 @@ def _portfolio_cases():
     return cases
 
 
-def _concentration_cases():
+def _concentration_cases(version):
     cases = []
-    for name, weights in _weight_sets().items():
-        metrics = concentration(pd.Series(weights, dtype=float))
-        cases += [_case(name, function, {'weights': weights}, metrics[key])
+    for name, weights in _weight_sets(version).items():
+        metrics = CONCENTRATION_ORACLES[version](pd.Series(weights, dtype=float))
+        cases += [_case(name, function, {'weights': weights}, metrics[key], version)
                   for function, key in CONCENTRATION_METRICS.items()]
     return cases
 
 
-def build() -> dict:
+def build(version=ANALYTICS_VERSION) -> dict:
     cases = (_single_series_cases() + _benchmark_cases() + _portfolio_cases()
-             + _concentration_cases())
-    return {'version': ANALYTICS_VERSION, 'periods_per_year': PERIODS_PER_YEAR,
+             + _concentration_cases(version))
+    return {'version': version, 'periods_per_year': PERIODS_PER_YEAR,
             'cases': cases}
 
 
 if __name__ == '__main__':
     with open(sys.argv[1], 'w', encoding='utf-8', newline='\n') as f:
-        json.dump(build(), f, ensure_ascii=False, indent=1)
+        json.dump(build(int(sys.argv[2]) if len(sys.argv) > 2 else ANALYTICS_VERSION), f,
+                  ensure_ascii=False, indent=1)
         f.write('\n')
