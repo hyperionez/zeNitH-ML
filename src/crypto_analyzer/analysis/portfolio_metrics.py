@@ -203,12 +203,12 @@ def risk_contributions(asset_returns: pd.DataFrame, weights: pd.Series) -> pd.Se
 
 def concentration(weights: pd.Series) -> dict:
     w = weights[weights > 0]
-    hhi = float((w ** 2).sum())
+    hhi = float(((w / w.sum()) ** 2).sum())
     return {
         'hhi' : hhi,
         # 1/HHI: portofolio ini setara dengan berapa posisi berbobot sama.
         'effective_positions' : 1 / hhi if hhi > 0 else 0,
-        'largest_weight' : float(w.max()) if len(w) else 0,
+        'largest_weight' : float(w.max() / w.sum()) if len(w) else 0,
     }
 
 
