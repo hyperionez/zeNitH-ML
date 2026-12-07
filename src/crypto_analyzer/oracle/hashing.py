@@ -11,19 +11,35 @@ lama tidak bisa diverifikasi. Perubahan = versi baru, bukan edit di sini.
 """
 import json
 from datetime import datetime, timezone
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from uuid import UUID
 
 from Crypto.Hash import keccak as _keccak
 
 from .ledger import QTY_PLACES, USD_PLACES
 
-HASH_VERSION = 1
+HASH_VERSION_V1 = 1
+HASH_VERSION_V2 = 2
+HASH_VERSION = HASH_VERSION_V1
+CURRENT_HASH_VERSION = HASH_VERSION_V2
+SUPPORTED_HASH_VERSIONS = (HASH_VERSION_V1, HASH_VERSION_V2)
 GENESIS = bytes(32)
 
 
 class HashingError(ValueError):
     pass
+
+
+class UnsupportedVersion(HashingError):
+    pass
+
+
+class UnsupportedEventForVersion(HashingError):
+    pass
+
+
+def is_supported_hash_version(version) -> bool:
+    return type(version) is int and version in SUPPORTED_HASH_VERSIONS
 
 
 def keccak(data: bytes) -> bytes:
@@ -34,8 +50,12 @@ def _decimal(value, places):
     """String desimal skala tetap. Menolak daripada membulatkan diam-diam."""
     if value is None:
         return None
-    if (not isinstance(value, Decimal) or not value.is_finite() or value.is_signed()
-            or value != round(value, places)):
+    try:
+        valid = (isinstance(value, Decimal) and value.is_finite() and not value.is_signed()
+                 and value == round(value, places))
+    except InvalidOperation:
+        valid = False
+    if not valid:
         raise HashingError(f'desimal tidak sah untuk skala {places}: {value!r}')
     return f'{value:.{places}f}'
 
@@ -46,14 +66,22 @@ def _timestamp(value):
     return value.astimezone(timezone.utc).strftime('%Y-%m-%dT%H:%M:%S.%fZ')
 
 
-def canonical_payload(e) -> bytes:
+def canonical_payload(e, version=HASH_VERSION_V1) -> bytes:
     """JSON UTF-8: key terurut, tanpa spasi, non-ASCII tidak di-escape, kosong = null."""
+    if not is_supported_hash_version(version):
+        raise UnsupportedVersion(f'#{e.seq}: hash_version {version!r} tidak didukung')
+    to_asset = getattr(e, 'to_asset', None)
+    to_quantity = getattr(e, 'to_quantity', None)
+    if version == HASH_VERSION_V1 and (e.type == 'SWAP' or to_asset is not None
+                                       or to_quantity is not None):
+        raise UnsupportedEventForVersion(
+            f'#{e.seq}: SWAP, to_asset, dan to_quantity butuh hash_version {HASH_VERSION_V2}')
     if not isinstance(e.event_id, UUID):
         raise HashingError(f'#{e.seq}: event_id harus UUID')
     if not e.source:
         raise HashingError(f'#{e.seq}: source wajib diisi')
     payload = {
-        'v': HASH_VERSION,
+        'v': version,
         'seq': e.seq,
         'event_id': str(e.event_id),
         'type': e.type,
@@ -68,6 +96,9 @@ def canonical_payload(e) -> bytes:
         'note': e.note,
         'reverses_seq': e.reverses_seq,
     }
+    if version == HASH_VERSION_V2:
+        payload['to_asset'] = to_asset
+        payload['to_quantity'] = _decimal(to_quantity, QTY_PLACES)
     return json.dumps(payload, sort_keys=True, separators=(',', ':'),
                       ensure_ascii=False).encode('utf-8')
 
