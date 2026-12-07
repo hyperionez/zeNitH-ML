@@ -10,10 +10,26 @@ from decimal import Decimal as D
 from uuid import UUID
 
 from crypto_analyzer.oracle import vectors
-from crypto_analyzer.oracle.hashing import (GENESIS, HashingError, canonical_payload,
-                                            chain_hash, keccak, leaf_hash, merkle_proof,
-                                            merkle_root, verify_proof)
-from crypto_analyzer.oracle.ledger import Event
+from crypto_analyzer.oracle.hashing import (
+    CURRENT_HASH_VERSION,
+    GENESIS,
+    HASH_VERSION,
+    HASH_VERSION_V1,
+    HASH_VERSION_V2,
+    SUPPORTED_HASH_VERSIONS,
+    HashingError,
+    UnsupportedEventForVersion,
+    UnsupportedVersion,
+    canonical_payload,
+    chain_hash,
+    is_supported_hash_version,
+    keccak,
+    leaf_hash,
+    merkle_proof,
+    merkle_root,
+    verify_proof,
+)
+from crypto_analyzer.oracle.ledger import Event, swap
 
 UTC = timezone.utc
 # shortcut: dibaca dari folder BE di sebelah, dilewati kalau tidak ada (mis. CI);
@@ -162,7 +178,207 @@ class TestVectors(unittest.TestCase):
     @unittest.skipUnless(os.path.exists(SPEC_VECTORS), 'spec BE tidak ada di sebelah repo ini')
     def test_sama_dengan_file_di_spec(self):
         with open(SPEC_VECTORS, encoding='utf-8') as f:
-            self.assertEqual(json.load(f), vectors.build())
+            raw_text = f.read()
+        built = vectors.build()
+        self.assertEqual(json.loads(raw_text), built)
+        expected_text = json.dumps(built, ensure_ascii=False, indent=2) + '\n'
+        self.assertEqual(raw_text.encode(), expected_text.encode())
+
+
+class TestCanonicalPayloadV2(unittest.TestCase):
+    def swap_event(self, **changes):
+        base = swap(
+            200,
+            'ETH',
+            D(1),
+            'BTC',
+            D('0.01996'),
+            D(1200),
+            D('2.4'),
+        )
+        stamped = {
+            **base.__dict__,
+            'event_id': UUID(int=200),
+            'occurred_at': datetime(2026, 12, 7, 0, 0, 0, 0, tzinfo=UTC),
+            'recorded_at': datetime(2026, 12, 7, 0, 0, 1, 0, tzinfo=UTC),
+            'source': 'manual',
+            **changes,
+        }
+        return Event(**stamped)
+
+    def test_version_constants_and_support_predicate(self):
+        self.assertEqual(HASH_VERSION_V1, 1)
+        self.assertEqual(HASH_VERSION_V2, 2)
+        self.assertEqual(HASH_VERSION, HASH_VERSION_V1)
+        self.assertEqual(CURRENT_HASH_VERSION, HASH_VERSION_V2)
+        self.assertEqual(SUPPORTED_HASH_VERSIONS, (1, 2))
+        self.assertTrue(is_supported_hash_version(1))
+        self.assertTrue(is_supported_hash_version(2))
+        for unsupported in (0, 3, -1, True, False, 1.0, '1', '2', None):
+            with self.subTest(version=unsupported):
+                self.assertFalse(is_supported_hash_version(unsupported))
+
+    def test_v2_swap_payload_exact_alphabetical_16_fields(self):
+        payload = canonical_payload(self.swap_event(), version=HASH_VERSION_V2)
+        expected = (
+            '{"amount_usd":"1200.00000000","asset":"ETH",'
+            '"event_id":"00000000-0000-0000-0000-0000000000c8","fee_usd":"2.40000000",'
+            '"note":null,"occurred_at":"2026-12-07T00:00:00.000000Z","price_usd":null,'
+            '"quantity":"1.000000000000000000","recorded_at":"2026-12-07T00:00:01.000000Z",'
+            '"reverses_seq":null,"seq":200,"source":"manual","to_asset":"BTC",'
+            '"to_quantity":"0.019960000000000000","type":"SWAP","v":2}'
+        )
+        self.assertEqual(payload.decode('utf-8'), expected)
+        parsed = json.loads(payload)
+        self.assertEqual(
+            list(parsed.keys()),
+            [
+                'amount_usd',
+                'asset',
+                'event_id',
+                'fee_usd',
+                'note',
+                'occurred_at',
+                'price_usd',
+                'quantity',
+                'recorded_at',
+                'reverses_seq',
+                'seq',
+                'source',
+                'to_asset',
+                'to_quantity',
+                'type',
+                'v',
+            ],
+        )
+
+    def test_v2_non_swap_payload_has_null_swap_fields(self):
+        payload = canonical_payload(event(), version=HASH_VERSION_V2)
+        parsed = json.loads(payload)
+        self.assertEqual(len(parsed), 16)
+        self.assertEqual(parsed['v'], 2)
+        self.assertIsNone(parsed['to_asset'])
+        self.assertIsNone(parsed['to_quantity'])
+
+    def test_v2_preserves_non_ascii_to_asset_and_note(self):
+        payload = canonical_payload(
+            self.swap_event(to_asset='牛来', note='swap 牛来 "ok" \\ line\nnext'),
+            version=HASH_VERSION_V2,
+        )
+        self.assertIn('"to_asset":"牛来"'.encode(), payload)
+        self.assertIn('"note":"swap 牛来 \\"ok\\" \\\\ line\\nnext"'.encode(), payload)
+
+    def test_v1_rejects_swap_and_swap_fields(self):
+        with self.assertRaises(UnsupportedEventForVersion):
+            canonical_payload(self.swap_event(), version=HASH_VERSION_V1)
+        with self.assertRaises(UnsupportedEventForVersion):
+            canonical_payload(self.swap_event())
+        with self.assertRaises(UnsupportedEventForVersion):
+            canonical_payload(event(to_asset='BTC'), version=HASH_VERSION_V1)
+        with self.assertRaises(UnsupportedEventForVersion):
+            canonical_payload(event(to_quantity=D(1)), version=HASH_VERSION_V1)
+
+    def test_unsupported_versions_rejected(self):
+        for unsupported in (0, 3, -1, True, False, 1.0, '2', None):
+            with self.subTest(version=unsupported), self.assertRaises(UnsupportedVersion):
+                canonical_payload(event(), version=unsupported)
+
+    def test_v2_rejects_invalid_to_quantity(self):
+        for invalid_quantity in (
+            D('0.0000000000000000001'),
+            D(-1),
+            D('-0'),
+            D('NaN'),
+            1.5,
+        ):
+            with self.subTest(to_quantity=invalid_quantity), self.assertRaises(HashingError):
+                canonical_payload(
+                    self.swap_event(to_quantity=invalid_quantity),
+                    version=HASH_VERSION_V2,
+                )
+
+
+class TestVectorsV2(unittest.TestCase):
+    def assert_chain_consistent(self, genesis_bytes, chain_data):
+        previous_hash = genesis_bytes
+        leaves = []
+        records = chain_data['records']
+        for record in records:
+            version = record['hash_version']
+            parsed_event = json.loads(record['payload'])
+            self.assertEqual(parsed_event, record['event'])
+            self.assertEqual(parsed_event['v'], version)
+            expected_key_count = 14 if version == HASH_VERSION_V1 else 16
+            self.assertEqual(len(parsed_event), expected_key_count)
+            salt_bytes = bytes.fromhex(record['salt'][2:])
+            payload_bytes = record['payload'].encode('utf-8')
+            computed_leaf = leaf_hash(salt_bytes, payload_bytes)
+            previous_hash = chain_hash(previous_hash, computed_leaf)
+            self.assertEqual('0x' + computed_leaf.hex(), record['leaf_hash'])
+            self.assertEqual('0x' + previous_hash.hex(), record['chain_hash'])
+            leaves.append(computed_leaf)
+        for batch in chain_data['batches']:
+            start_index = batch['from_seq'] - 1
+            end_index = batch['to_seq']
+            batch_leaves = leaves[start_index:end_index]
+            root = bytes.fromhex(batch['merkle_root'][2:])
+            self.assertEqual(root, merkle_root(batch_leaves))
+            self.assertEqual(batch['head_hash'], records[end_index - 1]['chain_hash'])
+            for proof_entry in batch['proofs']:
+                proof = [bytes.fromhex(node[2:]) for node in proof_entry['proof']]
+                leaf = batch_leaves[proof_entry['index']]
+                mask = proof_entry['sibling_on_left']
+                self.assertTrue(verify_proof(leaf, proof, mask, root))
+                tampered_leaf = bytes([leaf[0] ^ 1]) + leaf[1:]
+                self.assertFalse(verify_proof(tampered_leaf, proof, mask, root))
+
+    def test_v2_vectors_deterministic_and_mixed_chain_valid(self):
+        first_build = vectors.build(HASH_VERSION_V2)
+        second_build = vectors.build(HASH_VERSION_V2)
+        self.assertEqual(
+            json.dumps(first_build, ensure_ascii=False, indent=2).encode(),
+            json.dumps(second_build, ensure_ascii=False, indent=2).encode(),
+        )
+        self.assertEqual(first_build['stream'], 0)
+        self.assertEqual(first_build['hash_version'], HASH_VERSION_V2)
+        genesis_bytes = bytes.fromhex(first_build['genesis'][2:])
+        self.assertEqual(genesis_bytes, GENESIS)
+
+        chains = {chain['name']: chain for chain in first_build['chains']}
+        self.assertEqual(set(chains.keys()), {'v2-murni', 'campuran-v1-v2'})
+
+        pure_v2 = chains['v2-murni']
+        self.assertEqual(len(pure_v2['records']), 5)
+        self.assertTrue(all(rec['hash_version'] == HASH_VERSION_V2 for rec in pure_v2['records']))
+        self.assertEqual([batch['to_seq'] for batch in pure_v2['batches']], [1, 2, 3, 5])
+        self.assert_chain_consistent(genesis_bytes, pure_v2)
+
+        mixed = chains['campuran-v1-v2']
+        self.assertEqual(len(mixed['records']), 10)
+        self.assertEqual([rec['hash_version'] for rec in mixed['records']], [1, 1, 1, 1, 1, 2, 2, 2, 2, 2])
+        self.assertEqual([batch['from_seq'] for batch in mixed['batches']], [4, 4, 4, 4])
+        self.assertEqual([batch['to_seq'] for batch in mixed['batches']], [4, 5, 6, 8])
+        self.assert_chain_consistent(genesis_bytes, mixed)
+
+        v1_records = vectors.build(HASH_VERSION_V1)['records']
+        for mixed_record, v1_record in zip(mixed['records'][:5], v1_records, strict=True):
+            self.assertEqual(mixed_record['hash_version'], HASH_VERSION_V1)
+            for field_name in ('event', 'salt', 'payload', 'leaf_hash', 'chain_hash'):
+                self.assertEqual(mixed_record[field_name], v1_record[field_name])
+
+        crossing_batches = [batch for batch in mixed['batches'] if batch['to_seq'] >= 6]
+        self.assertEqual(len(crossing_batches), 2)
+        for batch in crossing_batches:
+            versions_in_batch = {
+                mixed['records'][seq - 1]['hash_version']
+                for seq in range(batch['from_seq'], batch['to_seq'] + 1)
+            }
+            self.assertEqual(versions_in_batch, {HASH_VERSION_V1, HASH_VERSION_V2})
+
+    def test_vectors_rejects_unsupported_version(self):
+        for unsupported in (0, 3, True, False):
+            with self.subTest(version=unsupported), self.assertRaises(ValueError):
+                vectors.build(unsupported)
 
 
 if __name__ == '__main__':
