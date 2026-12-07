@@ -224,7 +224,11 @@ def _v3_invalid_cases():
 
 
 def _fixed(value, places):
-    return None if value is None else f'{value:.{places}f}'
+    if value is None:
+        return None
+    text = format(value, 'f')
+    fraction = text.partition('.')[2].rstrip('0')
+    return f'{value:.{places}f}' if len(fraction) <= places else text
 
 
 def _event_json(e):
