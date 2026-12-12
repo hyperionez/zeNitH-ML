@@ -6,7 +6,7 @@ import logging
 import sys
 import tempfile
 from collections import Counter
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import ExitStack
 from datetime import datetime, timezone
 from pathlib import Path
@@ -37,6 +37,7 @@ from rag_eval.answers import (
     ANSWER_PROMPT_VERSION,
     JUDGE_PROMPT_VERSION,
     AnswerJudge,
+    AnswerMode,
     Passage,
 )
 from rag_eval.dataset import Dataset, DatasetError, load_dataset, write_corpus
@@ -229,8 +230,17 @@ def _answer(arguments: argparse.Namespace) -> int:
         )
     by_question = {str(record.get("question_id")): record for record in retrieval}
     target = run_folder / ANSWERS
-    if target.exists():
-        raise EvalAborted(f"{target} exists already; remove it to answer again")
+    manifest_path = run_folder / MANIFEST
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    answer_settings = {
+        "answer_model": eval_settings.answer_model,
+        "judge_model": eval_settings.judge_model,
+        "answer_prompt": ANSWER_PROMPT_VERSION,
+        "judge_prompt": JUDGE_PROMPT_VERSION,
+    }
+    done = _answered(target, manifest.get("answers"), answer_settings)
+    manifest["answers"] = answer_settings
+    _write_json(manifest_path, manifest)
     with ExitStack() as resources:
         client = resources.enter_context(create_http_client(USER_AGENT))
         judge = AnswerJudge(
@@ -239,29 +249,26 @@ def _answer(arguments: argparse.Namespace) -> int:
             ),
             judge=_gemini(client, indexing, eval_settings, eval_settings.judge_model),
         )
-        with target.open("w", encoding="utf-8", newline="\n") as handle:
+        with target.open("a", encoding="utf-8", newline="\n") as handle:
             for number, question in enumerate(dataset.questions, start=1):
                 record = by_question.get(question.question_id)
                 if record is None:
                     raise EvalAborted(f"no variant A result for {question.question_id}")
-                rows = [
-                    judge.rag(question, str(record.get("status")), _passages(record)),
-                    judge.long_context(question, dataset.documents, dataset.parsed),
-                ]
-                for row in rows:
+                if (question.question_id, AnswerMode.RAG.value) not in done:
+                    row = judge.rag(
+                        question, str(record.get("status")), _passages(record)
+                    )
                     handle.write(json.dumps(row.to_json(), ensure_ascii=False) + "\n")
+                    handle.flush()
+                if (question.question_id, AnswerMode.LONG_CONTEXT.value) not in done:
+                    row = judge.long_context(
+                        question, dataset.documents, dataset.parsed
+                    )
+                    handle.write(json.dumps(row.to_json(), ensure_ascii=False) + "\n")
+                    handle.flush()
                 logger.info(
                     "question %d of %d answered", number, len(dataset.questions)
                 )
-    manifest_path = run_folder / MANIFEST
-    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    manifest["answers"] = {
-        "answer_model": eval_settings.answer_model,
-        "judge_model": eval_settings.judge_model,
-        "answer_prompt": ANSWER_PROMPT_VERSION,
-        "judge_prompt": JUDGE_PROMPT_VERSION,
-    }
-    _write_json(manifest_path, manifest)
     print(f"answers: {target}")
     return EXIT_OK
 
@@ -352,6 +359,25 @@ def _gemini(
         requests_per_minute=eval_settings.answer_requests_per_minute,
         max_retries=indexing.llm_max_retries,
     )
+
+
+def _answered(
+    target: Path, previous: object, answer_settings: Mapping[str, str]
+) -> set[tuple[str, str]]:
+    if not target.exists():
+        return set()
+    if previous != answer_settings:
+        raise EvalAborted(
+            f"{target} was answered with other models or prompts; "
+            "remove it to answer again"
+        )
+    kept = [row for row in read_jsonl(target) if row.get("error") is None]
+    temporary = target.with_name(f"{target.name}.tmp")
+    with temporary.open("w", encoding="utf-8", newline="\n") as handle:
+        for row in kept:
+            handle.write(json.dumps(row, ensure_ascii=False) + "\n")
+    temporary.replace(target)
+    return {(str(row.get("question_id")), str(row.get("mode"))) for row in kept}
 
 
 def _passages(record: dict[str, object]) -> list[Passage]:
