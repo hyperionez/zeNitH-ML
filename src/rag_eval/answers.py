@@ -8,11 +8,16 @@ from ml_worker.rag.gemini import GeminiClient, GeminiError
 from ml_worker.rag.documents import SourceDocument
 from rag_eval.dataset import CorpusDocument, Question
 
-ANSWER_PROMPT_VERSION = "eval-answer-v1"
+ANSWER_PROMPT_VERSION = "eval-answer-v2"
 JUDGE_PROMPT_VERSION = "eval-judge-v1"
 ANSWER_MAX_TOKENS = 700
-JUDGE_MAX_TOKENS = 300
+JUDGE_MAX_TOKENS = 2048
 MAX_REASON_CHARACTERS = 400
+NO_NOTES = "The search found too few relevant notes for this question."
+CLOSEST_NOTE = (
+    "No note passed the relevance threshold. The closest note follows; it may not "
+    "answer the question."
+)
 
 ANSWER_INSTRUCTION = (
     "You answer questions for the owner of a personal crypto investing knowledge base. "
@@ -111,7 +116,7 @@ class AnswerJudge:
     ) -> AnswerRecord:
         notes = _notes(passages)
         if status != "ok":
-            notes = "The search found too few relevant notes for this question."
+            notes = f"{CLOSEST_NOTE}\n\n{notes}" if passages else NO_NOTES
         return self._answer(question, AnswerMode.RAG, notes, passages)
 
     def long_context(
