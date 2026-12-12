@@ -34,7 +34,7 @@ from ml_worker.rag.traces import (
 )
 
 MAX_ATTEMPTS = 3
-MIN_GOOD_CHUNKS = 2
+MIN_GOOD_CHUNKS = 1
 RECURSION_LIMIT = 4 * MAX_ATTEMPTS + 4
 
 logger = logging.getLogger("ml_worker.rag.query")
@@ -169,6 +169,7 @@ class GraphState(TypedDict):
     tried_plans: list[AttemptPlan]
     candidates: list[Candidate]
     passing: dict[uuid.UUID, ResultChunk]
+    closest: ResultChunk | None
     best_score: float | None
     rewrite_mode: RewriteMode
     exhausted: bool
@@ -259,6 +260,7 @@ class SearchService:
             "tried_plans": [],
             "candidates": [],
             "passing": {},
+            "closest": None,
             "best_score": None,
             "rewrite_mode": RewriteMode.NONE,
             "exhausted": False,
@@ -326,8 +328,11 @@ class SearchService:
         )
         finished = self._clock()
         passing = dict(state["passing"])
+        closest = state["closest"]
         threshold = self._settings.score_threshold
         for candidate, score in zip(candidates, scores, strict=True):
+            if closest is None or closest.score < score:
+                closest = ResultChunk.from_candidate(candidate, score)
             if score < threshold:
                 continue
             previous = passing.get(candidate.chunk_id)
@@ -349,6 +354,7 @@ class SearchService:
         }
         return {
             "passing": passing,
+            "closest": closest,
             "best_score": best,
             "stages": [*state["stages"], stage],
         }
@@ -461,13 +467,18 @@ def _outcome(request: SearchRequest, state: GraphState, version: int) -> SearchO
         key=lambda chunk: (-chunk.score, str(chunk.chunk_id)),
     )
     enough = len(ranked) >= MIN_GOOD_CHUNKS
+    if enough:
+        chunks = tuple(ranked[: request.top_k])
+    else:
+        closest = state["closest"]
+        chunks = () if closest is None else (closest,)
     return SearchOutcome(
         status=SearchStatus.OK if enough else SearchStatus.INSUFFICIENT,
         cached=False,
         index_version=version,
         attempts=len(state["tried_plans"]),
         queries=tuple(plan.query for plan in state["tried_plans"]),
-        chunks=tuple(ranked[: request.top_k]) if enough else (),
+        chunks=chunks,
         best_score=state["best_score"],
         suggestion=None if enough else _suggestion(request),
     )
