@@ -15,6 +15,7 @@ reports/
 collected_data/
 historical_folder/
 *.log
+eval-output/
 legacy-events.json
 migration-report.json
 migration-out/
