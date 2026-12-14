@@ -20,7 +20,11 @@ from ml_worker.rag.indexer import (
     Indexer,
     pipeline_signature,
 )
-from ml_worker.rag.privacy import llm_privacy_block_reason
+from ml_worker.rag.privacy import (
+    FREE_TIER_ON_REAL_OPT_IN_WARNING,
+    free_tier_on_real_opted_in,
+    llm_privacy_block_reason,
+)
 from ml_worker.rag.store import IndexStoreError, PostgresIndexStore
 
 EXIT_OK = 0
@@ -102,13 +106,23 @@ def _parse_arguments(argv: Sequence[str] | None) -> argparse.Namespace:
 def _context_generator(
     settings: IndexingSettings, resources: ExitStack
 ) -> ContextGenerator:
-    reason = llm_privacy_block_reason(settings.database_class, settings.billing_tier)
+    reason = llm_privacy_block_reason(
+        settings.database_class,
+        settings.billing_tier,
+        allow_free_tier_on_real=settings.allow_free_tier_on_real,
+    )
     if reason is not None:
         logger.warning("context prefix off: %s", reason)
         return NoContextGenerator()
-    if not settings.gemini_api_key:
+    if not settings.gemini_api_key.strip():
         logger.warning("context prefix off: GEMINI_API_KEY is not set")
         return NoContextGenerator()
+    if free_tier_on_real_opted_in(
+        settings.database_class,
+        settings.billing_tier,
+        allow_free_tier_on_real=settings.allow_free_tier_on_real,
+    ):
+        logger.warning(FREE_TIER_ON_REAL_OPT_IN_WARNING)
     client = resources.enter_context(create_http_client(USER_AGENT))
     try:
         return GeminiContextGenerator.from_settings(settings, client)
