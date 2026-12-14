@@ -6,10 +6,13 @@ from datetime import datetime
 from typing import Literal
 
 from fastapi import FastAPI, HTTPException, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, field_validator
 
 from ml_worker.config import WorkerSettings
 from ml_worker.embedding import Embedder, EmbeddingError
+from ml_worker.limits import BodySizeLimitMiddleware
 from ml_worker.rag.agent import (
     ResultChunk,
     SearchOutcome,
@@ -27,6 +30,10 @@ SearchServiceFactory = Callable[[Embedder], SearchService]
 MAX_QUERY_CHARACTERS = 500
 MAX_TOP_K = 10
 DEFAULT_TOP_K = 5
+MAX_ERROR_LOCATION_PARTS = 8
+MAX_ERROR_TEXT_CHARACTERS = 200
+FIRST_SURROGATE = 0xD800
+LAST_SURROGATE = 0xDFFF
 
 DocumentType = Literal["thesis", "journal", "philosophy", "research", "ai_analysis"]
 
@@ -66,7 +73,7 @@ class RagSearchRequest(BaseModel):
     @field_validator("query")
     @classmethod
     def _query_has_text(cls, value: str) -> str:
-        if not value.strip() or "\x00" in value:
+        if not value.strip() or _has_unsafe_characters(value):
             raise ValueError("query must hold text")
         return value.strip()
 
@@ -76,7 +83,11 @@ class RagSearchRequest(BaseModel):
         if value is None:
             return None
         symbol = value.strip().upper()
-        if not symbol or any(character.isspace() for character in symbol):
+        if (
+            not symbol
+            or _has_unsafe_characters(symbol)
+            or any(character.isspace() for character in symbol)
+        ):
             raise ValueError("asset must be one symbol")
         return symbol
 
@@ -133,6 +144,11 @@ def create_app(
         redoc_url=None,
         openapi_url=None,
     )
+    application.add_middleware(
+        BodySizeLimitMiddleware, max_body_bytes=settings.max_body_bytes
+    )
+    application.add_exception_handler(RequestValidationError, _validation_failed)
+    application.add_exception_handler(RecursionError, _nested_too_deeply)
 
     @application.get("/health")
     def health(request: Request) -> HealthResponse:
@@ -148,7 +164,13 @@ def create_app(
     def embed(payload: EmbedRequest, request: Request) -> EmbedResponse:
         _validate_texts(payload.texts, settings)
         embedder = _embedder(request)
-        vectors = embedder.embed(payload.texts)
+        try:
+            vectors = embedder.embed(payload.texts)
+        except EmbeddingError as error:
+            logger.warning("embedding failed: %s", type(error).__name__)
+            raise HTTPException(
+                status_code=503, detail="embedding model failed"
+            ) from error
         return EmbedResponse(
             model=embedder.model_name,
             dimension=embedder.dimension,
@@ -184,6 +206,47 @@ def create_app(
         return _search_response(outcome)
 
     return application
+
+
+async def _validation_failed(request: Request, error: Exception) -> JSONResponse:
+    problems = error.errors() if isinstance(error, RequestValidationError) else []
+    return JSONResponse(
+        status_code=422,
+        content={"detail": [_safe_problem(problem) for problem in problems]},
+    )
+
+
+async def _nested_too_deeply(request: Request, error: Exception) -> JSONResponse:
+    return JSONResponse(
+        status_code=400, content={"detail": "request body is nested too deeply"}
+    )
+
+
+def _safe_problem(problem: object) -> dict[str, object]:
+    if not isinstance(problem, dict):
+        return {"type": "invalid", "loc": [], "msg": "invalid request"}
+    location = problem.get("loc", ())
+    parts = location if isinstance(location, (list, tuple)) else ()
+    return {
+        "type": _safe_text(problem.get("type", "invalid")),
+        "loc": [
+            part if isinstance(part, int) else _safe_text(part)
+            for part in parts[:MAX_ERROR_LOCATION_PARTS]
+        ],
+        "msg": _safe_text(problem.get("msg", "invalid request")),
+    }
+
+
+def _safe_text(value: object) -> str:
+    text = str(value)[:MAX_ERROR_TEXT_CHARACTERS]
+    return text.encode("utf-8", "replace").decode("utf-8")
+
+
+def _has_unsafe_characters(text: str) -> bool:
+    return any(
+        character == "\x00" or FIRST_SURROGATE <= ord(character) <= LAST_SURROGATE
+        for character in text
+    )
 
 
 def _embedder(request: Request) -> Embedder:
@@ -244,6 +307,11 @@ def _validate_texts(texts: list[str], settings: WorkerSettings) -> None:
         if not text.strip():
             raise HTTPException(
                 status_code=422, detail=f"texts[{index}] must not be blank"
+            )
+        if _has_unsafe_characters(text):
+            raise HTTPException(
+                status_code=422,
+                detail=f"texts[{index}] must not hold NUL or surrogate characters",
             )
         if len(text) > settings.max_characters_per_text:
             raise HTTPException(
