@@ -28,7 +28,11 @@ from ml_worker.rag.context_prefix import (
 )
 from ml_worker.rag.gemini import GeminiClient, GeminiError, create_http_client
 from ml_worker.rag.indexer import IndexingAborted, Indexer, pipeline_signature
-from ml_worker.rag.privacy import llm_privacy_block_reason
+from ml_worker.rag.privacy import (
+    FREE_TIER_ON_REAL_OPT_IN_WARNING,
+    free_tier_on_real_opted_in,
+    llm_privacy_block_reason,
+)
 from ml_worker.rag.reranker import CrossEncoderReranker, RerankError
 from ml_worker.rag.retrieval import SearchStoreError, connect
 from ml_worker.rag.rewrite import GeminiQueryRewriter, QueryRewriter, RelaxingRewriter
@@ -41,7 +45,7 @@ from rag_eval.answers import (
     Passage,
 )
 from rag_eval.dataset import Dataset, DatasetError, load_dataset, write_corpus
-from rag_eval.report import ReportError, evaluate, read_jsonl
+from rag_eval.report import ReportError, evaluate, read_json_object, read_jsonl
 from rag_eval.runner import RetrievalRunner, missing_labels
 from rag_eval.settings import EvalSettings
 from rag_eval.variants import (
@@ -215,9 +219,15 @@ def _answer(arguments: argparse.Namespace) -> int:
     dataset = _dataset(arguments)
     eval_settings = EvalSettings.from_environment()
     indexing = IndexingSettings.from_environment()
-    reason = llm_privacy_block_reason(indexing.database_class, indexing.billing_tier)
+    reason = llm_privacy_block_reason(
+        indexing.database_class,
+        indexing.billing_tier,
+        allow_free_tier_on_real=indexing.allow_free_tier_on_real,
+    )
     if reason is not None:
         raise EvalAborted(f"answers need an LLM: {reason}")
+    if not indexing.gemini_api_key.strip():
+        raise EvalAborted("answers need GEMINI_API_KEY")
     run_folder = Path(arguments.run)
     retrieval = [
         record
@@ -231,7 +241,7 @@ def _answer(arguments: argparse.Namespace) -> int:
     by_question = {str(record.get("question_id")): record for record in retrieval}
     target = run_folder / ANSWERS
     manifest_path = run_folder / MANIFEST
-    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest = read_json_object(manifest_path)
     answer_settings = {
         "answer_model": eval_settings.answer_model,
         "judge_model": eval_settings.judge_model,
@@ -241,6 +251,12 @@ def _answer(arguments: argparse.Namespace) -> int:
     done = _answered(target, manifest.get("answers"), answer_settings)
     manifest["answers"] = answer_settings
     _write_json(manifest_path, manifest)
+    if free_tier_on_real_opted_in(
+        indexing.database_class,
+        indexing.billing_tier,
+        allow_free_tier_on_real=indexing.allow_free_tier_on_real,
+    ):
+        logger.warning(FREE_TIER_ON_REAL_OPT_IN_WARNING)
     with ExitStack() as resources:
         client = resources.enter_context(create_http_client(USER_AGENT))
         judge = AnswerJudge(
@@ -276,9 +292,7 @@ def _answer(arguments: argparse.Namespace) -> int:
 def _report(arguments: argparse.Namespace) -> int:
     dataset = _dataset(arguments)
     run_folder = Path(arguments.run)
-    manifest = json.loads((run_folder / MANIFEST).read_text(encoding="utf-8"))
-    if not isinstance(manifest, dict):
-        raise ReportError("manifest is not a JSON object")
+    manifest = read_json_object(run_folder / MANIFEST)
     answers_path = run_folder / ANSWERS
     threshold = manifest.get("score_threshold")
     summary, markdown = evaluate(
@@ -327,20 +341,40 @@ def _context_generator(
 ) -> ContextGenerator:
     if target is IndexKind.PLAIN:
         return NoContextGenerator()
-    reason = llm_privacy_block_reason(settings.database_class, settings.billing_tier)
+    reason = llm_privacy_block_reason(
+        settings.database_class,
+        settings.billing_tier,
+        allow_free_tier_on_real=settings.allow_free_tier_on_real,
+    )
     if reason is not None:
         raise EvalAborted(f"the prefix index needs Gemini: {reason}")
-    if not settings.gemini_api_key:
+    if not settings.gemini_api_key.strip():
         raise EvalAborted("the prefix index needs GEMINI_API_KEY")
+    if free_tier_on_real_opted_in(
+        settings.database_class,
+        settings.billing_tier,
+        allow_free_tier_on_real=settings.allow_free_tier_on_real,
+    ):
+        logger.warning(FREE_TIER_ON_REAL_OPT_IN_WARNING)
     client = resources.enter_context(create_http_client(USER_AGENT))
     return GeminiContextGenerator.from_settings(settings, client)
 
 
 def _rewriter(settings: QuerySettings, resources: ExitStack) -> QueryRewriter:
-    reason = llm_privacy_block_reason(settings.database_class, settings.billing_tier)
-    if reason is not None or not settings.gemini_api_key:
+    reason = llm_privacy_block_reason(
+        settings.database_class,
+        settings.billing_tier,
+        allow_free_tier_on_real=settings.allow_free_tier_on_real,
+    )
+    if reason is not None or not settings.gemini_api_key.strip():
         logger.warning("variant A rewrites by relaxing filters, without Gemini")
         return RelaxingRewriter()
+    if free_tier_on_real_opted_in(
+        settings.database_class,
+        settings.billing_tier,
+        allow_free_tier_on_real=settings.allow_free_tier_on_real,
+    ):
+        logger.warning(FREE_TIER_ON_REAL_OPT_IN_WARNING)
     client = resources.enter_context(create_http_client(USER_AGENT))
     return GeminiQueryRewriter.from_settings(settings, client)
 
