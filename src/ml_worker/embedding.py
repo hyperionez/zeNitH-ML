@@ -2,6 +2,8 @@ from collections.abc import Sequence
 from threading import Lock
 from typing import Protocol
 
+import numpy
+
 from ml_worker.config import WorkerSettings
 
 
@@ -37,9 +39,9 @@ class SentenceTransformerEmbedder:
         )
         self._model.max_seq_length = max_sequence_tokens
         dimension = self._model.get_embedding_dimension()
-        if dimension is None:
+        if dimension is None or int(dimension) < 1:
             raise EmbeddingError(
-                f"model {model_name} does not report an embedding dimension"
+                f"model {model_name} does not report a positive embedding dimension"
             )
         self._model_name = model_name
         self._dimension = int(dimension)
@@ -74,7 +76,10 @@ class SentenceTransformerEmbedder:
                 convert_to_numpy=True,
                 show_progress_bar=False,
             )
-        rows: list[list[float]] = vectors.tolist()
-        if len(rows) != len(texts) or any(len(row) != self._dimension for row in rows):
+        matrix = numpy.asarray(vectors, dtype=numpy.float64)
+        if matrix.shape != (len(texts), self._dimension):
             raise EmbeddingError("model returned vectors with an unexpected shape")
+        if not bool(numpy.isfinite(matrix).all()):
+            raise EmbeddingError("model returned vectors with non-finite values")
+        rows: list[list[float]] = matrix.tolist()
         return rows
