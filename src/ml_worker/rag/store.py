@@ -1,6 +1,7 @@
 import math
 import uuid
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Protocol
@@ -118,11 +119,13 @@ class PostgresIndexStore:
         self._connection.close()
 
     def try_lock(self) -> bool:
-        row = self._connection.execute(TRY_LOCK, (INDEXER_LOCK_KEY,)).fetchone()
+        with _database_errors("indexer lock failed"):
+            row = self._connection.execute(TRY_LOCK, (INDEXER_LOCK_KEY,)).fetchone()
         return bool(row and row[0])
 
     def stored_documents(self) -> dict[str, StoredDocument]:
-        rows = self._connection.execute(SELECT_DOCUMENTS).fetchall()
+        with _database_errors("reading rag_documents failed"):
+            rows = self._connection.execute(SELECT_DOCUMENTS).fetchall()
         documents: dict[str, StoredDocument] = {}
         for doc_id, source_path, content_hash, pipeline_signature in rows:
             if not (
@@ -143,12 +146,16 @@ class PostgresIndexStore:
         return documents
 
     def current_version(self) -> int:
-        row = self._connection.execute(SELECT_VERSION).fetchone()
+        with _database_errors("reading rag_index_state failed"):
+            row = self._connection.execute(SELECT_VERSION).fetchone()
         return _version(row)
 
     def replace_document(self, document: DocumentRecord) -> int:
         literals = [vector_literal(chunk.embedding) for chunk in document.chunks]
-        with self._connection.transaction():
+        with (
+            _database_errors("writing the document failed"),
+            self._connection.transaction(),
+        ):
             version = _version(self._connection.execute(BUMP_VERSION).fetchone())
             row = self._connection.execute(
                 UPSERT_DOCUMENT,
@@ -190,7 +197,10 @@ class PostgresIndexStore:
         return version
 
     def delete_document(self, doc_id: uuid.UUID) -> int:
-        with self._connection.transaction():
+        with (
+            _database_errors("removing the document failed"),
+            self._connection.transaction(),
+        ):
             version = _version(self._connection.execute(BUMP_VERSION).fetchone())
             self._connection.execute(DELETE_DOCUMENT, (doc_id,))
         return version
@@ -204,6 +214,14 @@ def vector_literal(values: Sequence[float]) -> str:
     if not all(math.isfinite(value) for value in values):
         raise IndexStoreError("embedding holds a value that is not finite")
     return "[" + ",".join(repr(float(value)) for value in values) + "]"
+
+
+@contextmanager
+def _database_errors(action: str) -> Iterator[None]:
+    try:
+        yield
+    except psycopg.Error as error:
+        raise IndexStoreError(f"{action}: {type(error).__name__}") from error
 
 
 def _version(row: tuple[object, ...] | None) -> int:
