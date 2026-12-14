@@ -63,14 +63,37 @@ def relative_source_path(root: Path, path: Path) -> str:
 
 def load_document(root: Path, path: Path, max_bytes: int) -> SourceDocument:
     resolved_root = root.resolve(strict=True)
-    source_path = relative_source_path(resolved_root, path)
+    resolved_path = _resolve_inside_root(root, resolved_root, path)
+    source_path = relative_source_path(resolved_root, resolved_path)
     if len(source_path) > MAX_SOURCE_PATH_CHARACTERS:
         raise DocumentError(source_path, "path is too long")
-    with path.open("rb") as handle:
+    with resolved_path.open("rb") as handle:
         raw = handle.read(max_bytes + 1)
     if len(raw) > max_bytes:
         raise DocumentError(source_path, f"file is larger than {max_bytes} bytes")
     return parse_document(source_path, raw)
+
+
+def _resolve_inside_root(root: Path, resolved_root: Path, path: Path) -> Path:
+    candidate = path if path.is_absolute() else resolved_root / path
+    rejected = DocumentError(path.name, "path is outside the knowledge folder")
+    if ".." in candidate.parts:
+        raise rejected
+    for base in (resolved_root, root.absolute()):
+        if not candidate.is_relative_to(base):
+            continue
+        current = base
+        for part in candidate.relative_to(base).parts:
+            current = current / part
+            if current.is_symlink():
+                raise rejected
+        break
+    else:
+        raise rejected
+    resolved_path = candidate.resolve(strict=True)
+    if not resolved_path.is_relative_to(resolved_root) or not resolved_path.is_file():
+        raise rejected
+    return resolved_path
 
 
 def parse_document(source_path: str, raw: bytes) -> SourceDocument:
@@ -123,22 +146,23 @@ def _split_front_matter(source_path: str, text: str) -> tuple[dict[str, str], st
             source_path, "front matter is not closed with ---"
         ) from error
     fields: dict[str, str] = {}
-    for line in lines[1:closing]:
+    for line_number, line in enumerate(lines[1:closing], start=2):
         if not line.strip():
             continue
         key, separator, value = line.partition(":")
         key = key.strip()
         if not separator or not key:
             raise DocumentError(
-                source_path, f"front matter line is not key: value: {line!r}"
+                source_path, f"front matter line {line_number} is not key: value"
             )
         if key not in ALLOWED_KEYS:
             allowed = ", ".join(sorted(ALLOWED_KEYS))
             raise DocumentError(
-                source_path, f"front matter key {key!r} is not one of: {allowed}"
+                source_path,
+                f"front matter line {line_number} uses a key that is not one of: {allowed}",
             )
         if key in fields:
-            raise DocumentError(source_path, f"front matter key {key!r} is repeated")
+            raise DocumentError(source_path, f"front matter key {key} is repeated")
         fields[key] = _unquote(value.strip())
     return fields, "\n".join(lines[closing + 1 :])
 
