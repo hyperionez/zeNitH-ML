@@ -44,7 +44,7 @@ jobs:
           done
           docker logs ledger-db
           exit 1
-      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951
       - run: uv sync --locked --extra worker
         working-directory: portofolio-ml
       - run: uv run pytest -q
