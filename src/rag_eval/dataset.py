@@ -103,8 +103,14 @@ def load_dataset(corpus_path: Path, questions_path: Path) -> Dataset:
 def write_corpus(documents: Sequence[CorpusDocument], directory: Path) -> None:
     if any(directory.iterdir()):
         raise DatasetError(f"{directory} must be empty before the corpus is written")
+    root = directory.resolve()
     for document in documents:
+        where = f"corpus {document.source_path!r}"
+        _check_source_path(where, document.source_path)
+        _check_front_matter(where, document)
         target = directory.joinpath(*PurePosixPath(document.source_path).parts)
+        if not target.resolve().is_relative_to(root):
+            raise DatasetError(f"{where}: source_path leaves {directory}")
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(document.markdown(), encoding="utf-8", newline="\n")
 
@@ -143,18 +149,33 @@ def _corpus_document(number: int, record: dict[str, object]) -> CorpusDocument:
     doc_type = _text(where, record, "doc_type")
     if doc_type not in DOCUMENT_TYPES:
         raise DatasetError(f"{where}: doc_type {doc_type!r} is not known")
-    title = _text(where, record, "title")
-    if "\n" in title or "\r" in title:
-        raise DatasetError(f"{where}: title must be one line")
-    return CorpusDocument(
+    document = CorpusDocument(
         source_path=source_path,
-        title=title,
+        title=_text(where, record, "title"),
         doc_type=doc_type,
         asset=_optional_text(where, record, "asset"),
         written_at=_text(where, record, "written_at"),
         body=_text(where, record, "body"),
         sources=tuple(_text_list(where, record, "sources")),
     )
+    _check_front_matter(where, document)
+    return document
+
+
+def _check_front_matter(where: str, document: CorpusDocument) -> None:
+    fields = {
+        "title": document.title,
+        "doc_type": document.doc_type,
+        "asset": document.asset,
+        "written_at": document.written_at,
+    }
+    for key, value in fields.items():
+        if value is not None and _breaks_line(value):
+            raise DatasetError(f"{where}: {key} must be one line")
+
+
+def _breaks_line(value: str) -> bool:
+    return len(value.splitlines()) > 1 or value != value.strip()
 
 
 def _check_source_path(where: str, source_path: str) -> None:
@@ -162,6 +183,8 @@ def _check_source_path(where: str, source_path: str) -> None:
     if (
         path.is_absolute()
         or "\\" in source_path
+        or ":" in source_path
+        or _breaks_line(source_path)
         or any(part in {"", ".", ".."} or part.startswith(".") for part in path.parts)
         or not source_path.endswith(DOCUMENT_SUFFIX)
     ):
@@ -322,4 +345,6 @@ def _text_list(where: str, record: dict[str, object], key: str) -> list[str]:
         isinstance(item, str) and item.strip() for item in value
     ):
         raise DatasetError(f"{where}: {key} must be a list of non-empty text")
+    if any("\x00" in item for item in value):
+        raise DatasetError(f"{where}: {key} holds a NUL character")
     return [item.strip() for item in value]
