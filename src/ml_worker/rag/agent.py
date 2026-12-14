@@ -1,4 +1,5 @@
 import logging
+import math
 import time
 import uuid
 from collections.abc import Callable, Mapping, Sequence
@@ -21,9 +22,15 @@ from ml_worker.rag.cache import (
     cache_key,
     normalize_query,
 )
+from ml_worker.rag.documents import DOCUMENT_TYPES
 from ml_worker.rag.gemini import GeminiError
 from ml_worker.rag.reranker import Reranker
-from ml_worker.rag.retrieval import Candidate, SearchFilters, SearchStore
+from ml_worker.rag.retrieval import (
+    Candidate,
+    SearchFilters,
+    SearchStore,
+    SearchStoreError,
+)
 from ml_worker.rag.rewrite import QueryRewriter
 from ml_worker.rag.traces import (
     RewriteMode,
@@ -101,22 +108,25 @@ class ResultChunk:
         if not isinstance(value, dict):
             raise ValueError("cached chunk is not an object")
         asset = value.get("asset")
-        score = value.get("score")
-        if not (asset is None or isinstance(asset, str)) or not isinstance(
-            score, (int, float)
-        ):
-            raise ValueError("cached chunk has fields of an unexpected type")
+        if not (asset is None or isinstance(asset, str)):
+            raise ValueError("cached chunk asset has an unexpected type")
+        doc_type = _text(value, "doc_type")
+        if doc_type not in DOCUMENT_TYPES:
+            raise ValueError("cached chunk has an unknown document type")
+        written_at = datetime.fromisoformat(_text(value, "written_at"))
+        if written_at.utcoffset() is None:
+            raise ValueError("cached chunk written_at has no time zone")
         return cls(
             chunk_id=uuid.UUID(_text(value, "chunk_id")),
             doc_id=uuid.UUID(_text(value, "doc_id")),
             title=_text(value, "title"),
             source_path=_text(value, "source_path"),
-            doc_type=_text(value, "doc_type"),
+            doc_type=doc_type,
             asset=asset,
-            written_at=datetime.fromisoformat(_text(value, "written_at")),
+            written_at=written_at,
             section=_text(value, "section"),
             content=_text(value, "content"),
-            score=float(score),
+            score=_unit_score(value.get("score")),
         )
 
 
@@ -448,7 +458,7 @@ class SearchService:
                     "chunks": [chunk.to_json() for chunk in outcome.chunks],
                 },
             )
-        except QueryCacheError as error:
+        except (QueryCacheError, SearchStoreError) as error:
             logger.warning("cache write skipped: %s", error)
 
     def _record(self, traces: TraceStore, trace: TraceRecord) -> None:
@@ -490,20 +500,36 @@ def _outcome_from_cache(
     attempts = stored.get("attempts")
     best_score = stored.get("best_score")
     chunks = stored.get("chunks")
-    if not isinstance(attempts, int) or not isinstance(chunks, list):
-        raise ValueError("cached result is missing attempts or chunks")
-    if not (best_score is None or isinstance(best_score, (int, float))):
-        raise ValueError("cached best score has an unexpected type")
+    if (
+        isinstance(attempts, bool)
+        or not isinstance(attempts, int)
+        or not 1 <= attempts <= MAX_ATTEMPTS
+    ):
+        raise ValueError("cached attempts are out of range")
+    if not isinstance(chunks, list) or not 1 <= len(chunks) <= request.top_k:
+        raise ValueError("cached chunks are missing or exceed top_k")
+    parsed_chunks = tuple(ResultChunk.from_json(chunk) for chunk in chunks)
+    if any(chunk.written_at > request.filters.as_of for chunk in parsed_chunks):
+        raise ValueError("cached chunk was written after as_of")
     return SearchOutcome(
         status=SearchStatus.OK,
         cached=True,
         index_version=version,
         attempts=attempts,
         queries=(request.query,),
-        chunks=tuple(ResultChunk.from_json(chunk) for chunk in chunks),
-        best_score=None if best_score is None else float(best_score),
+        chunks=parsed_chunks,
+        best_score=None if best_score is None else _unit_score(best_score),
         suggestion=None,
     )
+
+
+def _unit_score(value: object) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise TypeError("cached score has an unexpected type")
+    score = float(value)
+    if not math.isfinite(score) or not 0.0 <= score <= 1.0:
+        raise ValueError("cached score is out of range")
+    return score
 
 
 def _suggestion(request: SearchRequest) -> Suggestion:
