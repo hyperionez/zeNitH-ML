@@ -24,6 +24,6 @@ jobs:
         run: |
           image="ghcr.io/${OWNER,,}/zenith-ml:${TAG}"
           printf '%s' "$TOKEN" | docker login ghcr.io --username "$ACTOR" --password-stdin
+          trap 'docker logout ghcr.io' EXIT
           docker build --tag "$image" .
           docker push "$image"
-          docker logout ghcr.io
