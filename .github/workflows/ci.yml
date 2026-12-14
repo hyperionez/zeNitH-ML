@@ -14,7 +14,41 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
+          path: portofolio-ml
           persist-credentials: false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          repository: hyperionez/zeNitH-BE
+          ref: main
+          path: portofolio-be
+          token: ${{ secrets.BE_READ_TOKEN }}
+          persist-credentials: false
+      - name: Start postgres with pg_search
+        run: |
+          docker build --tag zenith-ledger-db:ci portofolio-be/infra/postgres
+          docker run --detach --name ledger-db \
+            --env POSTGRES_USER=ledger \
+            --env POSTGRES_PASSWORD=ci-db-secret-58 \
+            --env POSTGRES_DB=ledger \
+            --publish 127.0.0.1:5432:5432 \
+            --health-cmd "pg_isready -h 127.0.0.1 -U ledger -d ledger" \
+            --health-interval 2s \
+            --health-timeout 5s \
+            --health-retries 30 \
+            zenith-ledger-db:ci
+          for attempt in $(seq 1 60); do
+            if [ "$(docker inspect --format '{{.State.Health.Status}}' ledger-db)" = "healthy" ]; then
+              exit 0
+            fi
+            sleep 2
+          done
+          docker logs ledger-db
+          exit 1
       - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e
       - run: uv sync --locked --extra worker
+        working-directory: portofolio-ml
       - run: uv run pytest -q
+        working-directory: portofolio-ml
+        env:
+          DATABASE_URL: postgres://ledger:ci-db-secret-58@localhost:5432/ledger
+          REQUIRE_DB: "1"
