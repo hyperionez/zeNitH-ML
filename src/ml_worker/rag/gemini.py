@@ -1,4 +1,5 @@
 import json
+import math
 import re
 import time
 from collections.abc import Callable, Sequence
@@ -206,18 +207,17 @@ def _rate_limit_error(payload: bytes, retry_header: str | None) -> GeminiError:
 def _retry_after(payload: bytes, retry_header: str | None) -> float | None:
     if retry_header is not None:
         try:
-            return max(0.0, float(retry_header.strip()))
+            parsed = float(retry_header.strip())
         except ValueError:
-            pass
+            parsed = math.nan
+        if math.isfinite(parsed):
+            return max(0.0, parsed)
     try:
         document = json.loads(payload)
     except ValueError:
         return None
-    details = (
-        document.get("error", {}).get("details", [])
-        if isinstance(document, dict)
-        else []
-    )
+    error_object = document.get("error") if isinstance(document, dict) else None
+    details = error_object.get("details", []) if isinstance(error_object, dict) else []
     if not isinstance(details, list):
         return None
     for detail in details:
