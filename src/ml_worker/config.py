@@ -20,6 +20,7 @@ DEFAULT_BATCH_SIZE = 16
 DEFAULT_MAX_SEQUENCE_TOKENS = 1024
 DEFAULT_MAX_TEXTS_PER_REQUEST = 64
 DEFAULT_MAX_CHARACTERS_PER_TEXT = 8000
+DEFAULT_MAX_BODY_BYTES = 4 * 1024 * 1024
 MAX_PORT = 65535
 
 DEFAULT_KNOWLEDGE_DIR = "/knowledge"
@@ -60,6 +61,7 @@ class WorkerSettings:
     max_sequence_tokens: int = DEFAULT_MAX_SEQUENCE_TOKENS
     max_texts_per_request: int = DEFAULT_MAX_TEXTS_PER_REQUEST
     max_characters_per_text: int = DEFAULT_MAX_CHARACTERS_PER_TEXT
+    max_body_bytes: int = DEFAULT_MAX_BODY_BYTES
 
     def __post_init__(self) -> None:
         if not self.host.strip():
@@ -75,6 +77,7 @@ class WorkerSettings:
             ("ML_WORKER_MAX_SEQUENCE_TOKENS", self.max_sequence_tokens),
             ("ML_WORKER_MAX_TEXTS", self.max_texts_per_request),
             ("ML_WORKER_MAX_CHARACTERS", self.max_characters_per_text),
+            ("ML_WORKER_MAX_BODY_BYTES", self.max_body_bytes),
         ):
             if value < 1:
                 raise ConfigurationError(f"{name} must be a positive integer")
@@ -85,11 +88,14 @@ class WorkerSettings:
     ) -> "WorkerSettings":
         source = os.environ if environment is None else environment
         return cls(
-            host=source.get("ML_WORKER_HOST", DEFAULT_HOST),
+            host=source.get("ML_WORKER_HOST", DEFAULT_HOST).strip(),
             port=_read_integer(source, "ML_WORKER_PORT", DEFAULT_PORT),
-            model_name=source.get("ML_WORKER_MODEL_NAME", DEFAULT_MODEL_NAME),
+            model_name=source.get("ML_WORKER_MODEL_NAME", DEFAULT_MODEL_NAME).strip(),
             model_revision=source.get(
                 "ML_WORKER_MODEL_REVISION", DEFAULT_MODEL_REVISION
+            ).strip(),
+            max_body_bytes=_read_integer(
+                source, "ML_WORKER_MAX_BODY_BYTES", DEFAULT_MAX_BODY_BYTES
             ),
             batch_size=_read_integer(
                 source, "ML_WORKER_BATCH_SIZE", DEFAULT_BATCH_SIZE
@@ -115,6 +121,7 @@ class IndexingSettings:
     context_model: str = DEFAULT_CONTEXT_MODEL
     billing_tier: BillingTier = BillingTier.FREE
     database_class: DatabaseClass = DatabaseClass.REAL
+    allow_free_tier_on_real: bool = False
     chunk_characters: int = DEFAULT_CHUNK_CHARACTERS
     chunk_overlap: int = DEFAULT_CHUNK_OVERLAP
     max_document_bytes: int = DEFAULT_MAX_DOCUMENT_BYTES
@@ -122,6 +129,7 @@ class IndexingSettings:
     llm_max_retries: int = DEFAULT_LLM_MAX_RETRIES
 
     def __post_init__(self) -> None:
+        _require_flag(self.allow_free_tier_on_real)
         if not str(self.knowledge_dir).strip():
             raise ConfigurationError("RAG_KNOWLEDGE_DIR must not be empty")
         if not MODEL_NAME_PATTERN.fullmatch(self.context_model):
@@ -168,6 +176,9 @@ class IndexingSettings:
             database_class=_read_choice(
                 source, "RAG_DATABASE_CLASS", DatabaseClass, DatabaseClass.REAL
             ),
+            allow_free_tier_on_real=_read_boolean(
+                source, "RAG_ALLOW_FREE_TIER_ON_REAL", False
+            ),
             chunk_characters=_read_integer(
                 source, "RAG_CHUNK_CHARACTERS", DEFAULT_CHUNK_CHARACTERS
             ),
@@ -194,6 +205,7 @@ class QuerySettings:
     rewrite_model: str = DEFAULT_CONTEXT_MODEL
     billing_tier: BillingTier = BillingTier.FREE
     database_class: DatabaseClass = DatabaseClass.REAL
+    allow_free_tier_on_real: bool = False
     reranker_name: str = DEFAULT_RERANKER_NAME
     reranker_revision: str = DEFAULT_RERANKER_REVISION
     rerank_max_tokens: int = DEFAULT_RERANK_MAX_TOKENS
@@ -207,6 +219,7 @@ class QuerySettings:
     trace_retention_days: int = DEFAULT_TRACE_RETENTION_DAYS
 
     def __post_init__(self) -> None:
+        _require_flag(self.allow_free_tier_on_real)
         if not MODEL_NAME_PATTERN.fullmatch(self.rewrite_model):
             raise ConfigurationError("RAG_REWRITE_MODEL is not a valid model name")
         _validate_base_url(self.gemini_base_url)
@@ -258,6 +271,9 @@ class QuerySettings:
             database_class=_read_choice(
                 source, "RAG_DATABASE_CLASS", DatabaseClass, DatabaseClass.REAL
             ),
+            allow_free_tier_on_real=_read_boolean(
+                source, "RAG_ALLOW_FREE_TIER_ON_REAL", False
+            ),
             reranker_name=_read_text(
                 source, "RAG_RERANKER_MODEL", DEFAULT_RERANKER_NAME
             ),
@@ -296,13 +312,16 @@ def _validate_base_url(base_url: str) -> None:
     try:
         parts = urlsplit(base_url)
         host = parts.hostname
+        port = parts.port
     except ValueError as error:
         raise ConfigurationError("GEMINI_BASE_URL cannot be parsed") from error
     if host is None:
         raise ConfigurationError("GEMINI_BASE_URL must name a host")
+    if port == 0:
+        raise ConfigurationError("GEMINI_BASE_URL port must be between 1 and 65535")
     if parts.username is not None or parts.password is not None:
         raise ConfigurationError("GEMINI_BASE_URL must not hold credentials")
-    if parts.query or parts.fragment:
+    if "?" in base_url or "#" in base_url:
         raise ConfigurationError("GEMINI_BASE_URL must not hold a query")
     secure = parts.scheme == "https" or (
         parts.scheme == "http" and host in LOOPBACK_HOSTS
@@ -329,6 +348,22 @@ def _read_choice(
     except ValueError as error:
         allowed = ", ".join(member.value for member in choices)
         raise ConfigurationError(f"{name} must be one of: {allowed}") from error
+
+
+def _read_boolean(source: Mapping[str, str], name: str, default: bool) -> bool:
+    raw = source.get(name)
+    if raw is None or raw == "":
+        return default
+    if raw == "true":
+        return True
+    if raw == "false":
+        return False
+    raise ConfigurationError(f"{name} must be true or false")
+
+
+def _require_flag(value: object) -> None:
+    if not isinstance(value, bool):
+        raise ConfigurationError("RAG_ALLOW_FREE_TIER_ON_REAL must be true or false")
 
 
 def _read_integer(source: Mapping[str, str], name: str, default: int) -> int:
