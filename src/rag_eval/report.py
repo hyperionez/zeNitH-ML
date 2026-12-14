@@ -25,14 +25,37 @@ class ReportError(ValueError):
 
 def read_jsonl(path: Path) -> list[dict[str, object]]:
     records: list[dict[str, object]] = []
-    for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+    for number, line in enumerate(_read_text(path).splitlines(), 1):
         if not line.strip():
             continue
-        record = json.loads(line)
+        record = _parse_json(line, f"{path.name}:{number}")
         if not isinstance(record, dict):
             raise ReportError(f"{path.name}:{number} is not a JSON object")
         records.append(record)
     return records
+
+
+def read_json_object(path: Path) -> dict[str, object]:
+    record = _parse_json(_read_text(path), path.name)
+    if not isinstance(record, dict):
+        raise ReportError(f"{path.name} is not a JSON object")
+    return record
+
+
+def _read_text(path: Path) -> str:
+    try:
+        return path.read_text(encoding="utf-8")
+    except FileNotFoundError as error:
+        raise ReportError(f"{path.name} is missing") from error
+    except UnicodeDecodeError as error:
+        raise ReportError(f"{path.name} is not UTF-8 text") from error
+
+
+def _parse_json(text: str, where: str) -> object:
+    try:
+        return json.loads(text)
+    except ValueError as error:
+        raise ReportError(f"{where} is not valid JSON") from error
 
 
 def scored_records(
