@@ -1,134 +1,174 @@
 # zeNitH-ML
 
-Sisi Python dari **zeNitH**, ledger portofolio crypto yang riwayatnya bisa dibuktikan tidak pernah diubah. Gambaran app lengkap, aturan pembukuan, dan aturan hashing ada di README `zeNitH-BE`.
+[![ci](https://github.com/hyperionez/zeNitH-ML/actions/workflows/ci.yml/badge.svg)](https://github.com/hyperionez/zeNitH-ML/actions/workflows/ci.yml)
+![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-3776AB)
+![License: MIT](https://img.shields.io/badge/license-MIT-blue)
 
-## Peran repo ini
+The Python side of **zeNitH**, a crypto portfolio ledger whose history can be proven to have never been altered.
 
-1. **Oracle (implementasi acuan).** `crypto_analyzer/oracle/` berisi versi Python dari aturan pembukuan (`ledger.py`, fungsi murni `replay(events) -> State` dengan `Decimal`) dan hashing v1 (`hashing.py`). Backend Rust di `zeNitH-BE` harus menghasilkan angka dan byte yang sama persis dengan oracle ini.
-2. **Generator kontrak data.** Oracle menghasilkan file yang dipakai semua implementasi:
-   - `fixtures.py`: kasus replay (riwayat sah beserta hasil yang diharapkan, dan riwayat yang wajib ditolak).
-   - `vectors.py`: test vector hashing (payload, leaf, chain, root Merkle, bukti).
-3. **ml-worker.** Layanan Python di Docker (`src/ml_worker/`). Saat ini berisi endpoint embedding untuk pencarian catatan; model risiko terjadwal (volatilitas, VaR terkalibrasi, regime, anomali) menyusul. Hasil model ditulis ke Postgres; aplikasi Rust hanya membacanya.
-4. **Lab riset.** Eksperimen yang protokolnya di-anchor lebih dulu, dan riset RLVR dengan ledger deterministik sebagai verifier.
+This repository has three jobs:
 
-## Menjalankan
+1. **Reference oracle.** A plain Python implementation of zeNitH's bookkeeping and hashing rules. The Rust backend in [`zeNitH-BE`](https://github.com/hyperionez/zeNitH-BE) must produce exactly the same numbers and bytes.
+2. **ml-worker.** A local service that serves embeddings and retrieval-augmented search over the owner's own notes for the zeNitH assistant.
+3. **Evaluation.** A harness that measures retrieval and answer quality, with ablations and a long-context baseline.
 
-```
-uv sync
+## Contents
+
+- [Features](#features)
+- [Getting started](#getting-started)
+- [Reference oracle and data contract](#reference-oracle-and-data-contract)
+- [ml-worker](#ml-worker)
+- [RAG indexing](#rag-indexing)
+- [RAG search](#rag-search)
+- [RAG evaluation](#rag-evaluation)
+- [Privacy](#privacy)
+- [Testing and CI](#testing-and-ci)
+- [Roadmap](#roadmap)
+- [License](#license)
+
+## Features
+
+- **Oracle:** pure `replay(events) -> State` with `Decimal` arithmetic, hashing v1 and v2, Merkle roots and proofs.
+- **Data contract generators:** replay fixtures, hashing test vectors, analytics fixtures, and a synthetic demo dataset, all reproducible from fixed seeds.
+- **Embedding API:** `BAAI/bge-m3` (1024 dimensions, normalized) on CPU, pinned model revision, loopback only.
+- **Hybrid RAG search:** pgvector cosine search plus BM25 (`pg_search`), fused with Reciprocal Rank Fusion, reranked by a `BAAI/bge-reranker-v2-m3` cross-encoder, and orchestrated by a LangGraph agent that rewrites the query when results are weak.
+- **Anti-lookahead:** every search takes an `as_of` time and never returns a note written after it.
+- **Idempotent indexer:** markdown with front matter, heading-aware chunking, optional LLM context prefixes, one document per transaction, advisory lock.
+- **Evaluation harness:** recall@5, MRR@10, hit@1, status accuracy, latency, per-category recall, cross-validated threshold curves, seven retrieval ablations, and RAG versus long-context answers graded by an LLM judge.
+- **Hardened API:** request size limits, strict validation, sanitized error messages, and no query text in traces.
+
+## Getting started
+
+### Prerequisites
+- Python 3.11 or newer
+- [uv](https://docs.astral.sh/uv/)
+- For ml-worker: about 4.6 GB of disk for the model download, and PostgreSQL with the zeNitH migrations
+
+### Install and test
+
+```sh
+uv sync                    # oracle and tests
+uv sync --extra worker     # adds ml-worker dependencies
 uv run pytest
 ```
 
-Membuat ulang kontrak data ke repo `zeNitH-BE` yang ada di sebelah repo ini:
+## Reference oracle and data contract
 
-```
+`src/crypto_analyzer/oracle/` contains:
+
+| Module | Purpose |
+|---|---|
+| `ledger.py` | bookkeeping rules and replay |
+| `hashing.py` | canonical payload, leaf and chain hashes, Merkle tree |
+| `fixtures.py` | replay cases: valid histories with expected results, and histories that must be rejected |
+| `vectors.py` | hashing test vectors: payloads, leaves, chains, roots, proofs |
+| `analytics_fixtures.py` | expected risk and return statistics |
+| `demo_fixture.py` | synthetic dataset for demo mode |
+
+Regenerate the data contract into a `zeNitH-BE` clone next to this repository:
+
+```sh
 uv run python -m crypto_analyzer.oracle.fixtures ../zeNitH-BE/spec/fixtures/ledger-v2.json 2
 uv run python -m crypto_analyzer.oracle.vectors ../zeNitH-BE/spec/test-vectors/stream0-v1.json
 ```
 
-Semua angka di fixture dan test vector adalah angka karangan yang dibuat dari seed tetap, sehingga file bisa dibuat ulang persis sama.
+All numbers in fixtures and vectors are made up from fixed seeds, so the files can be regenerated identically.
 
 ## ml-worker
 
-Model embedding `BAAI/bge-m3` (1024 dimensi, vektor dinormalisasi) berjalan di CPU dengan revisi model yang dipin. Endpoint hanya untuk `127.0.0.1`:
-
-- `GET /health`: `{status, model, dimension, rag_search}`, menjawab setelah model embedding dan reranker selesai dimuat.
-- `POST /embed`: `{"texts": [...]}` → `{model, dimension, embeddings}`. Teks kosong, lebih dari 64 teks, teks lebih dari 8000 karakter, atau teks berisi NUL atau surrogate UTF-16 ditolak dengan 422; body lebih dari 4 MiB ditolak dengan 413; model yang gagal menghasilkan vektor valid dijawab 503.
-- `POST /rag/search`: pencarian catatan untuk asisten (lihat bagian Query RAG).
-
-Menjalankan lokal (unduhan model pertama sekitar 4,6 GB ke cache Hugging Face: BGE-M3 dan reranker):
-
-```
-uv sync --extra worker
+```sh
 uv run ml-worker
 ```
 
-Pengaturan lewat environment: `ML_WORKER_HOST`, `ML_WORKER_PORT` (default 8765), `ML_WORKER_MODEL_NAME`, `ML_WORKER_MODEL_REVISION`, `ML_WORKER_BATCH_SIZE`, `ML_WORKER_MAX_SEQUENCE_TOKENS` (default 1024), `ML_WORKER_MAX_TEXTS`, `ML_WORKER_MAX_CHARACTERS`, `ML_WORKER_MAX_BODY_BYTES` (default 4194304).
+| Endpoint | Description |
+|---|---|
+| `GET /health` | `{status, model, dimension, rag_search}`; answers once the embedding model and reranker are loaded |
+| `POST /embed` | `{"texts": [...]}` → `{model, dimension, embeddings}` |
+| `POST /rag/search` | passage search for the assistant |
 
-Image Docker dibangun dari `Dockerfile` (torch versi CPU, user non-root, cache model di volume `/models`) dan dipublikasikan ke `ghcr.io/<owner>/zenith-ml:<tag>` oleh workflow `image` setiap tag `v*`. Compose untuk menjalankannya ada di repo `zeNitH-BE` (`infra/compose.yaml`, profil `ml`).
+Limits: up to 64 texts per request and 8000 characters per text; empty texts, NUL characters, and lone surrogates are rejected with 422; bodies over 4 MiB with 413; a model that fails to return valid vectors answers 503.
 
-### Indexing RAG
+Settings: `ML_WORKER_HOST`, `ML_WORKER_PORT` (default 8765), `ML_WORKER_MODEL_NAME`, `ML_WORKER_MODEL_REVISION`, `ML_WORKER_BATCH_SIZE`, `ML_WORKER_MAX_SEQUENCE_TOKENS` (default 1024), `ML_WORKER_MAX_TEXTS`, `ML_WORKER_MAX_CHARACTERS`, `ML_WORKER_MAX_BODY_BYTES` (default 4194304).
 
-`ml-worker-index` membaca semua file `.md` di folder pengetahuan (default `/knowledge`, folder dan file yang diawali titik dilewati, symlink tidak diikuti) lalu menulis ke tabel `rag_documents` dan `rag_chunks` (migration `0012_rag` di `zeNitH-BE`). Setiap file diawali front matter:
+### Docker
 
-```
+The `Dockerfile` builds a CPU-only image (non-root user, model cache on the `/models` volume). The `image` workflow publishes `ghcr.io/<owner>/zenith-ml:<tag>` for every `v*` tag. Compose for running it lives in `zeNitH-BE` (`infra/compose.yaml`, profile `ml`).
+
+## RAG indexing
+
+`ml-worker-index` reads every `.md` file in the knowledge folder (default `/knowledge`; dot files and symlinks are skipped) and writes `rag_documents` and `rag_chunks`. Each file starts with front matter:
+
+```yaml
 ---
-title: Judul dokumen
+title: Document title
 doc_type: thesis | journal | philosophy | research | ai_analysis
-asset: SIMBOL (opsional)
-written_at: 2026-03-01 atau 2026-03-01T09:30:00+07:00
+asset: SYMBOL          # optional
+written_at: 2026-03-01 # or 2026-03-01T09:30:00+07:00
 ---
 ```
 
-Tanggal tanpa jam dibaca sebagai akhir hari itu di UTC+7, supaya filter anti-lookahead tidak memakai dokumen sebelum hari itu selesai.
+A date without a time is read as the end of that day in UTC+7.
 
-Alurnya: potong per heading markdown lalu per sekitar 1600 karakter (`langchain-text-splitters`), buat `context_prefix` per chunk dengan Gemini bila diizinkan, embed `context_prefix + chunk` dengan BGE-M3, lalu simpan satu dokumen per transaksi. Dokumen dengan hash isi dan konfigurasi pipeline yang sama dilewati; file yang hilang dihapus dari index; setiap perubahan menaikkan `rag_index_state.version`. Run yang terputus cukup dijalankan ulang. Folder kosong tidak menghapus index kecuali dengan `--allow-empty`, dan hanya satu run yang boleh berjalan dalam satu waktu (advisory lock).
+Pipeline: split by markdown heading, then into chunks of about 1600 characters; optionally generate a `context_prefix` per chunk with Gemini; embed `context_prefix + chunk` with BGE-M3; store one document per transaction. Unchanged documents are skipped, missing files are removed, and every change bumps `rag_index_state.version` so the assistant's answer cache is invalidated.
 
-`context_prefix` dikirim ke Gemini hanya bila `RAG_DATABASE_CLASS=demo`, `RAG_LLM_BILLING_TIER=paid`, atau `RAG_ALLOW_FREE_TIER_ON_REAL=true`, dan `GEMINI_API_KEY` terisi. Ledger asli dengan free tier (default) tetap diindeks tanpa prefix, tanpa ada data yang keluar dari laptop. `RAG_ALLOW_FREE_TIER_ON_REAL=true` adalah izin sadar dari pemilik: dokumen pengetahuan dan query ikut terkirim ke Gemini free tier, yang boleh ditinjau manusia dan dipakai Google untuk melatih model. Setiap kali Gemini dinyalakan dengan izin ini, log menulis satu peringatan. Jangan tulis nominal posisi asli di `knowledge/`, karena tidak ada penyaring angka sebelum teks dikirim.
-
-```
+```sh
 uv run ml-worker-index --dry-run
 uv run ml-worker-index
-docker compose -f infra/compose.yaml --env-file infra/.env --profile ml run --rm ml-worker /app/.venv/bin/python -m ml_worker.rag
 ```
 
-Kode keluar: 0 berhasil, 1 ada dokumen yang gagal dibaca atau diproses (dokumen lain tetap tersimpan), 2 run dihentikan (konfigurasi, koneksi, lock, kunci API ditolak, kuota harian habis).
+Exit codes: `0` success, `1` some documents failed (the rest are stored), `2` run stopped (configuration, connection, lock, rejected API key, or daily quota).
 
-Pengaturan: koneksi database lewat `ML_DATABASE_URL` atau variabel libpq (`PGHOST`, `PGPORT`, `PGUSER`, `PGPASSWORD`, `PGDATABASE`); `RAG_KNOWLEDGE_DIR`, `GEMINI_API_KEY`, `GEMINI_BASE_URL`, `RAG_CONTEXT_MODEL` (default `gemini-3.5-flash-lite`), `RAG_LLM_BILLING_TIER` (`free`/`paid`), `RAG_DATABASE_CLASS` (`real`/`demo`), `RAG_ALLOW_FREE_TIER_ON_REAL` (`true`/`false`, default `false`; nilai lain menghentikan startup), `RAG_CHUNK_CHARACTERS` (default 1600, maksimal 4000), `RAG_CHUNK_OVERLAP` (default 200), `RAG_MAX_DOCUMENT_BYTES` (default 400000), `RAG_LLM_REQUESTS_PER_MINUTE` (default 10), `RAG_LLM_MAX_RETRIES` (default 2).
-
-### Query RAG
-
-`POST /rag/search` mencari potongan catatan yang relevan untuk satu pertanyaan. Endpoint ini hanya mengembalikan potongan; jawaban akhir beserta sitasinya ditulis asisten di aplikasi.
+## RAG search
 
 ```json
-{"query": "apa dampak halving bitcoin?", "as_of": "2026-12-11T00:00:00+07:00",
+{"query": "what does the halving mean for bitcoin?", "as_of": "2026-12-11T00:00:00+07:00",
  "doc_types": ["thesis"], "asset": "BTC", "top_k": 5}
 ```
 
-`query` 1–500 karakter, `as_of` wajib dan memakai zona waktu, `doc_types` opsional (`thesis`, `journal`, `philosophy`, `research`, `ai_analysis`), `asset` opsional, `top_k` 1–10 (default 5). Hanya dokumen dengan `written_at <= as_of` yang dipakai, jadi pertanyaan tentang masa lalu tidak melihat catatan yang ditulis sesudahnya.
+1. **Exact cache**, keyed by the normalized query, filters, `top_k`, index version, and the set of documents visible at `as_of`. Only `ok` results are cached.
+2. **Retrieve and rerank:** pgvector and BM25 candidates, RRF fusion, cross-encoder scores from 0 to 1.
+3. **Retry:** if no chunk passes `RAG_SCORE_THRESHOLD`, the query is rewritten and searched again, up to 3 attempts. `as_of` is never relaxed.
+4. **Insufficient:** the response returns `status: insufficient`, a suggestion of what kind of note is missing, and the single closest chunk, still within `as_of`.
 
-Alurnya:
+Every search is recorded in `rag_traces` (status, attempts, scores, stage durations) without the query text, and traces expire after `RAG_TRACE_RETENTION_DAYS`.
 
-1. Cache persis: kunci dari pertanyaan yang dinormalisasi, filter, `top_k`, versi index, dan himpunan dokumen yang terlihat pada `as_of`. Hanya hasil `ok` yang disimpan; entri dari versi index lama dihapus.
-2. Bila tidak ada di cache, graph LangGraph berjalan: embed pertanyaan dengan BGE-M3, ambil kandidat dari pgvector (cosine) dan BM25 (`pg_search`), gabungkan dengan RRF, lalu nilai ulang terhadap pertanyaan asli dengan cross-encoder `BAAI/bge-reranker-v2-m3` (skor 0–1).
-3. Hasil cukup bila minimal 1 potongan berskor ≥ `RAG_SCORE_THRESHOLD`. Bila kurang, query ditulis ulang dan dicari lagi, maksimal 3 percobaan. Penulisan ulang memakai Gemini dengan aturan privasi yang sama seperti `context_prefix`; bila Gemini tidak diizinkan, tidak ada kunci, atau gagal, percobaan berikutnya melepas filter `doc_types`/`asset` dan mengambil kandidat lebih banyak. `as_of` tidak pernah dilonggarkan.
-4. Bila tetap kurang, status `insufficient` dengan `suggestion` (topik, jenis dokumen, aset, dan batas tanggal dokumen yang dibutuhkan) dan satu potongan berskor tertinggi dari semua percobaan, walau di bawah ambang. Potongan ini tetap mematuhi `as_of`. Hasil `insufficient` tidak masuk cache.
+## RAG evaluation
 
-Respons: `{status, cached, index_version, attempts, queries, chunks: [{chunk_id, doc_id, title, source_path, doc_type, asset, written_at, section, content, score}], best_score, suggestion}`. Database atau model yang tidak siap menghasilkan 503.
+The `rag-eval` command runs on its own two databases (with and without context prefixes), so the real index is never touched. The corpus and questions are JSONL files kept outside the repository.
 
-Setiap pencarian dicatat di tabel `rag_traces` (status, jumlah percobaan, mode penulisan ulang, skor tertinggi, durasi per tahap) tanpa teks pertanyaan, dan dihapus setelah `RAG_TRACE_RETENTION_DAYS` hari. Tidak ada trace yang dikirim ke layanan luar.
-
-Pengaturan: `RAG_RERANKER_MODEL`, `RAG_RERANKER_REVISION`, `RAG_RERANK_MAX_TOKENS` (default 512), `RAG_RERANK_BATCH_SIZE` (default 8), `RAG_CANDIDATES` (default 20), `RAG_WIDENED_CANDIDATES` (default 40, maksimal 100), `RAG_SCORE_THRESHOLD` (default 0.3, dikalibrasi ulang pada set evaluasi), `RAG_RRF_K` (default 60), `RAG_REWRITE_MODEL` (default `gemini-3.5-flash-lite`), `RAG_REWRITE_MAX_RETRIES` (default 1), `RAG_TRACE_RETENTION_DAYS` (default 90), ditambah pengaturan database, Gemini, `RAG_LLM_BILLING_TIER`, `RAG_DATABASE_CLASS` dan `RAG_ALLOW_FREE_TIER_ON_REAL` yang sama dengan indexing. Migration `0013_rag_query` di `zeNitH-BE` dan `infra/ml-grants.sql` harus sudah diterapkan.
-
-### Evaluasi RAG
-
-`python -m rag_eval` (atau `rag-eval`) mengukur kualitas pencarian dan jawaban pada korpus evaluasi, terpisah dari index sungguhan. Korpus dan pertanyaan disimpan sebagai JSONL di luar repo dan diberikan lewat `--corpus` dan `--questions`:
-
-- Korpus, satu dokumen per baris: `source_path` (path relatif berakhiran `.md`), `title`, `doc_type`, `asset` (opsional), `written_at`, `body`, `sources` (URL rujukan).
-- Pertanyaan, satu per baris: `id`, `question`, `as_of`, `doc_types` dan `asset` (opsional), `category` (`single_fact`, `multi_document`, `paraphrase`, `exact_term`, `time_bound`, `unanswerable`), `evidence` (daftar `source_path` + `quote`), `reference_answer`. Pertanyaan `unanswerable` tidak punya bukti; pertanyaan lain wajib punya. Sebuah potongan dihitung relevan bila memuat kutipan bukti, sehingga label tetap berlaku walau ukuran chunk diubah.
-
-Evaluasi memakai dua database sendiri (`infra/rag-eval.sql` di `zeNitH-BE`, lalu `ledger-migrate` ke keduanya): `RAG_EVAL_PREFIX_URL` untuk index dengan `context_prefix` dan `RAG_EVAL_PLAIN_URL` untuk index tanpa prefix. Index, cache, dan trace sungguhan tidak disentuh.
-
-```
-uv sync --extra worker
-uv run rag-eval check --corpus <corpus.jsonl> --questions <questions.jsonl>
-uv run rag-eval index --corpus <corpus.jsonl> --questions <questions.jsonl>
-uv run rag-eval run --corpus <corpus.jsonl> --questions <questions.jsonl> --out eval-output/<nama>
-uv run rag-eval answer --corpus <corpus.jsonl> --questions <questions.jsonl> --run eval-output/<nama>
-uv run rag-eval report --corpus <corpus.jsonl> --questions <questions.jsonl> --run eval-output/<nama>
+```sh
+uv run rag-eval check  --corpus <corpus.jsonl> --questions <questions.jsonl>
+uv run rag-eval index  --corpus <corpus.jsonl> --questions <questions.jsonl>
+uv run rag-eval run    --corpus <corpus.jsonl> --questions <questions.jsonl> --out eval-output/<name>
+uv run rag-eval answer --corpus <corpus.jsonl> --questions <questions.jsonl> --run eval-output/<name>
+uv run rag-eval report --corpus <corpus.jsonl> --questions <questions.jsonl> --run eval-output/<name>
 ```
 
-- `check` memvalidasi korpus dan pertanyaan: kutipan harus ada di dokumennya, dokumen bukti tidak boleh ditulis setelah `as_of` dan harus lolos filter pertanyaan.
-- `index` mengindeks korpus ke kedua database dengan pipeline indexing yang sama, lalu memeriksa bahwa setiap kutipan bukti utuh di salah satu potongan. Index prefix butuh Gemini, jadi butuh `RAG_DATABASE_CLASS=demo`, `RAG_LLM_BILLING_TIER=paid`, atau `RAG_ALLOW_FREE_TIER_ON_REAL=true`.
-- `run` menjalankan setiap pertanyaan pada varian A (produksi, dengan agen), B (satu percobaan), C (tanpa reranker), D (tanpa full-text), E (tanpa semantik), F (tanpa prefix), dan G (full-text `tsvector` sebagai pembanding BM25). `--variants` memilih sebagian.
-- `answer` membuat jawaban dari potongan varian A dan dari seluruh korpus yang terlihat pada `as_of` (long context), lalu menilainya dengan model juri (`RAG_EVAL_ANSWER_MODEL`, default `gemini-3.5-flash-lite`; `RAG_EVAL_JUDGE_MODEL`, default `gemini-3.5-flash`; `RAG_EVAL_REQUESTS_PER_MINUTE`, default 4). Aturan privasi yang sama berlaku. Bila `answers.jsonl` sudah ada (misalnya run berhenti karena kuota harian habis), perintah yang sama melanjutkan: baris yang berhasil disimpan, baris yang gagal dan pertanyaan yang belum dijawab dikerjakan lagi. Melanjutkan ditolak bila model atau versi prompt berbeda dari run sebelumnya.
-- `report` menulis `summary.json` dan `report.md`: recall@5, MRR@10, hit@1, ketepatan status `ok`/`insufficient`, jumlah potongan yang melanggar `as_of` (harus 0), latensi p50/p95, recall per kategori, kurva ambang reranker dengan validasi silang 5-fold, dan perbandingan jawaban RAG dengan long context.
+- **Variants:** A (production agent), B (single attempt), C (no reranker), D (no full-text), E (no semantic search), F (no context prefix), G (`tsvector` full-text as a BM25 baseline).
+- **Answers:** RAG answers versus long-context answers over the whole visible corpus, graded by a judge model. The `answer` step resumes after an interruption such as a daily quota stop.
+- **Report:** `summary.json` and `report.md` with recall@5, MRR@10, hit@1, status accuracy, `as_of` violations (must be 0), p50/p95 latency, per-category recall, a 5-fold cross-validated threshold curve, and the answer comparison.
 
-Hasil ditulis ke folder `--out`; `eval-output/` diabaikan git.
+## Privacy
 
-## Data
+- No real portfolio data is stored in this repository. Fixtures and vectors use made-up numbers, and `.gitignore` blocks portfolio files, backups, reports, logs, and notebooks as a second fence.
+- Text goes to Gemini only when `RAG_DATABASE_CLASS=demo`, `RAG_LLM_BILLING_TIER=paid`, or the explicit opt-in `RAG_ALLOW_FREE_TIER_ON_REAL=true` is set. By default, the real ledger is indexed and searched entirely on the local machine.
+- With the free-tier opt-in, knowledge documents and queries are sent to the Gemini free tier, where they may be reviewed and used for training. A warning is logged every time it is enabled. Do not write real position amounts in the knowledge folder.
+- ml-worker listens on loopback only.
 
-Repo ini tidak menyimpan data portofolio asli dalam bentuk apa pun. Data asli tinggal di luar repo; `.gitignore` menolak file portofolio, backup, laporan, log, dan notebook sebagai pagar kedua.
+## Testing and CI
 
-## Lisensi
+```sh
+uv run pytest
+```
 
-MIT
+CI checks out `zeNitH-BE` next to this repository, starts PostgreSQL with pgvector and `pg_search`, and runs the full suite with `REQUIRE_DB=1`. Security and abuse cases live in dedicated `*_security.py` files.
+
+## Roadmap
+
+- Scheduled risk models: volatility baselines (EWMA, GARCH, HAR), calibrated VaR with Kupiec and Christoffersen tests, market regimes (HMM), and anomaly detection. Deep learning models ship only if they beat the baselines statistically.
+- Forecasts written to PostgreSQL and anchored on-chain before their validity window starts.
+- Research: pre-registered experiments and RLVR with the deterministic ledger as the verifier.
+
+## License
+
+Released under the [MIT License](LICENSE).
