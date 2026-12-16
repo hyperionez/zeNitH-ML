@@ -24,11 +24,17 @@ worker = [
     "httpx>=0.28,<0.29",
     "langchain-text-splitters>=1.1,<1.3",
     "langgraph>=1.2.24,<1.3",
+    "arch>=8.0,<10.0",
+    "lightgbm>=4.7,<5.0",
+    "scipy>=1.14,<2.0",
 ]
 
 [project.scripts]
 ml-worker = "ml_worker.__main__:main"
 ml-worker-index = "ml_worker.rag.__main__:main"
+ml-worker-history = "ml_worker.risk.__main__:main"
+ml-worker-evaluate = "ml_worker.risk.evaluate:main"
+ml-worker-forecast = "ml_worker.risk.forecast:main"
 rag-eval = "rag_eval.__main__:main"
 
 [dependency-groups]
