@@ -10,6 +10,12 @@ from ml_worker.risk.series import MIN_HISTORY_DAYS, DailySeries, future_sum
 TEST_DAYS = 365
 HORIZONS = (1, 7)
 SIGNIFICANCE = 0.05
+MCS_ALPHA = 0.10
+MCS_RESAMPLES = 2000
+MCS_BLOCK_LENGTH = 7.0
+MCS_SEED = 20261220
+STANDARD_ERROR_FLOOR = 1e-15
+DM_MIN_OBSERVATIONS = 20
 MAX_FAILED_FORECAST_SHARE = 0.05
 MIN_TRAIN_DAYS = MIN_HISTORY_DAYS - TEST_DAYS
 
@@ -48,9 +54,12 @@ class ModelScore:
     dm_statistic: float | None = None
     dm_p_value: float | None = None
     compared_with: str | None = None
+    mcs_p_value: float | None = None
+    in_mcs_90: bool | None = None
+    var_guard_rejected: bool | None = None
 
     def metrics(self) -> dict[str, object]:
-        return {
+        values: dict[str, object] = {
             "test_days": self.days,
             "qlike": _finite(self.qlike),
             "mse": _finite(self.mse),
@@ -62,6 +71,13 @@ class ModelScore:
             "dm_p_value": _finite(self.dm_p_value),
             "dm_compared_with": self.compared_with,
         }
+        if self.mcs_p_value is not None:
+            values["mcs_p_value"] = _finite(self.mcs_p_value)
+        if self.in_mcs_90 is not None:
+            values["in_mcs_90"] = self.in_mcs_90
+        if self.var_guard_rejected is not None:
+            values["var_guard_rejected"] = self.var_guard_rejected
+        return values
 
 
 def _finite(value: float | None) -> float | None:
@@ -80,7 +96,9 @@ def qlike_losses(realized: np.ndarray, forecasts: np.ndarray) -> np.ndarray:
     return ratio - np.log(ratio) - 1.0
 
 
-def mincer_zarnowitz(realized: np.ndarray, forecasts: np.ndarray) -> tuple[float, float, float]:
+def mincer_zarnowitz(
+    realized: np.ndarray, forecasts: np.ndarray
+) -> tuple[float, float, float]:
     design = np.column_stack([np.ones(len(forecasts)), forecasts])
     coefficients, *_ = np.linalg.lstsq(design, realized, rcond=None)
     fitted = design @ coefficients
@@ -107,14 +125,19 @@ def diebold_mariano(
     if variance <= 0:
         return 0.0, 1.0
     statistic = mean / np.sqrt(variance / count)
-    correction = np.sqrt((count + 1 - 2 * horizon + horizon * (horizon - 1) / count) / count)
+    correction = np.sqrt(
+        (count + 1 - 2 * horizon + horizon * (horizon - 1) / count) / count
+    )
     statistic *= correction
     p_value = 2.0 * float(stats.t.sf(abs(statistic), df=count - 1))
     return float(statistic), p_value
 
 
 def walk_forward(
-    model: VolatilityModel, series: DailySeries, horizon: int, test_days: int = TEST_DAYS
+    model: VolatilityModel,
+    series: DailySeries,
+    horizon: int,
+    test_days: int = TEST_DAYS,
 ) -> ForecastPath:
     total = len(series)
     first_origin = total - test_days - horizon + 1
@@ -167,7 +190,8 @@ def score_paths(paths: Sequence[ForecastPath]) -> HorizonResult:
         path
         for path in paths
         if len(path.forecasts) > 0
-        and path.failed <= MAX_FAILED_FORECAST_SHARE * (len(path.forecasts) + path.failed)
+        and path.failed
+        <= MAX_FAILED_FORECAST_SHARE * (len(path.forecasts) + path.failed)
     ]
     if not usable:
         raise EvaluationError("no model produced a usable forecast path")
@@ -184,9 +208,14 @@ def score_paths(paths: Sequence[ForecastPath]) -> HorizonResult:
         if path is not champion:
             own_losses, champion_losses = _common_losses(path, champion)
             if len(own_losses) > horizon:
-                statistic, p_value = diebold_mariano(own_losses, champion_losses, horizon)
+                statistic, p_value = diebold_mariano(
+                    own_losses, champion_losses, horizon
+                )
                 compared = champion.model
-                if own_losses.mean() < champion_losses.mean() and p_value < SIGNIFICANCE:
+                if (
+                    own_losses.mean() < champion_losses.mean()
+                    and p_value < SIGNIFICANCE
+                ):
                     champion = path
         scores.append(
             ModelScore(
@@ -206,3 +235,109 @@ def score_paths(paths: Sequence[ForecastPath]) -> HorizonResult:
             )
         )
     return HorizonResult(horizon, tuple(scores), champion.model)
+
+
+@dataclass(frozen=True)
+class ConfidenceSet:
+    models: tuple[str, ...]
+    p_values: tuple[float, ...]
+    included: tuple[bool, ...]
+
+    def p_value(self, model: str) -> float | None:
+        return self.p_values[self.models.index(model)] if model in self.models else None
+
+    def contains(self, model: str) -> bool:
+        return model in self.models and self.included[self.models.index(model)]
+
+
+def stationary_bootstrap_indices(
+    length: int,
+    resamples: int = MCS_RESAMPLES,
+    block_length: float = MCS_BLOCK_LENGTH,
+    seed: int = MCS_SEED,
+) -> np.ndarray:
+    generator = np.random.default_rng(seed)
+    indices = np.empty((resamples, length), dtype=np.int64)
+    indices[:, 0] = generator.integers(0, length, resamples)
+    switch = 1.0 / block_length
+    for position in range(1, length):
+        restart = generator.random(resamples) < switch
+        fresh = generator.integers(0, length, resamples)
+        indices[:, position] = np.where(
+            restart, fresh, (indices[:, position - 1] + 1) % length
+        )
+    return indices
+
+
+def model_confidence_set(
+    loss_matrix: np.ndarray,
+    names: Sequence[str],
+    alpha: float = MCS_ALPHA,
+    resamples: int = MCS_RESAMPLES,
+    block_length: float = MCS_BLOCK_LENGTH,
+    seed: int = MCS_SEED,
+) -> ConfidenceSet:
+    losses = np.asarray(loss_matrix, dtype=float)
+    if losses.ndim != 2 or losses.shape[1] != len(names):
+        raise EvaluationError("loss matrix columns must match model names")
+    if not np.isfinite(losses).all():
+        raise EvaluationError("loss matrix must be finite")
+    observations, total = losses.shape
+    p_values = np.ones(total)
+    if total > 1 and observations >= 2:
+        indices = stationary_bootstrap_indices(
+            observations, resamples, block_length, seed
+        )
+        sample_means = losses.mean(axis=0)
+        boot_means = losses[indices].mean(axis=1)
+        active = list(range(total))
+        running = 0.0
+        while len(active) >= 2:
+            subset = np.array(active)
+            relative = sample_means[subset] - sample_means[subset].mean()
+            boot = boot_means[:, subset]
+            deviations = boot - boot.mean(axis=1, keepdims=True) - relative
+            errors = np.sqrt(np.mean(deviations**2, axis=0))
+            safe = errors > STANDARD_ERROR_FLOOR
+            divisor = np.where(safe, errors, 1.0)
+            t_values = np.where(safe, relative / divisor, 0.0)
+            boot_t = np.where(safe, deviations / divisor, 0.0)
+            statistic = float(t_values.max())
+            p_step = float(np.mean(boot_t.max(axis=1) >= statistic))
+            worst = int(subset[int(np.argmax(t_values))])
+            running = max(running, p_step)
+            p_values[worst] = running
+            active.remove(worst)
+        p_values[active[0]] = 1.0
+    return ConfidenceSet(
+        tuple(names),
+        tuple(float(value) for value in p_values),
+        tuple(bool(value >= alpha) for value in p_values),
+    )
+
+
+def dm_hln_worse_p_value(
+    comparator_losses: np.ndarray, candidate_losses: np.ndarray, horizon: int, lag: int
+) -> float:
+    differential = np.asarray(comparator_losses, dtype=float) - np.asarray(
+        candidate_losses, dtype=float
+    )
+    differential = differential[np.isfinite(differential)]
+    count = len(differential)
+    if count <= max(lag + 1, DM_MIN_OBSERVATIONS):
+        return 1.0
+    mean = float(differential.mean())
+    centered = differential - mean
+    variance = float(centered @ centered) / count
+    for step in range(1, lag + 1):
+        weight = 1.0 - step / (lag + 1)
+        variance += 2.0 * weight * float(centered[step:] @ centered[:-step]) / count
+    if not np.isfinite(variance) or variance <= 0:
+        return 1.0
+    correction = np.sqrt(
+        (count + 1 - 2 * horizon + horizon * (horizon - 1) / count) / count
+    )
+    statistic = float(correction * mean / np.sqrt(variance / count))
+    if not np.isfinite(statistic):
+        return 1.0
+    return float(stats.t.cdf(statistic, df=count - 1))
