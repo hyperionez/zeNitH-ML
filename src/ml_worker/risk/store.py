@@ -3,11 +3,13 @@ import os
 import uuid
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import date, datetime
 from decimal import Decimal
+from typing import TYPE_CHECKING
 
 import psycopg
 
+from ml_worker.risk.covariance import CorrelationSnapshotDraft
 from ml_worker.risk.forecast_hash import (
     FORECAST_HASH_VERSION_V1,
     GENESIS,
@@ -19,6 +21,10 @@ from ml_worker.risk.forecast_hash import (
 )
 from ml_worker.risk.history import SOURCE, HourlyBar
 from ml_worker.risk.series import HourlyClose
+
+if TYPE_CHECKING:
+    from ml_worker.risk.anomaly import MarketAnomalyDraft
+    from ml_worker.risk.regime import RegimeSnapshotDraft
 
 CONNECT_TIMEOUT_SECONDS = 10
 MAX_PARAMS_BYTES = 16_384
@@ -58,6 +64,58 @@ INSERT INTO forecasts (
 VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
 """
 SALT_BYTES = 32
+MAX_SNAPSHOT_METADATA_BYTES = 8_192
+SELECT_CORRELATION_EXISTS = "SELECT 1 FROM correlation_snapshots WHERE as_of_date = %s LIMIT 1"
+SELECT_COVARIANCE_CHAMPION = """
+SELECT run_id, model, params, created_at FROM model_runs
+WHERE task = 'covariance' AND asset = 'MARKET' AND champion
+ORDER BY created_at DESC LIMIT 1
+"""
+INSERT_CORRELATION_SNAPSHOT = """
+INSERT INTO correlation_snapshots (
+  snapshot_id, as_of_date, model_run_id, method, assets, asset_tiers, matrix_upper,
+  fallback_reason, metadata
+)
+VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb)
+ON CONFLICT (as_of_date) DO NOTHING
+"""
+MAX_STATE_PROBS_BYTES = 512
+SELECT_REGIME_EXISTS = (
+    "SELECT 1 FROM regime_snapshots WHERE asset = %s AND as_of_date = %s LIMIT 1"
+)
+SELECT_REGIME_CHAMPION = """
+SELECT run_id, model, params, created_at FROM model_runs
+WHERE task = 'regime' AND asset = %s AND champion
+ORDER BY created_at DESC LIMIT 1
+"""
+INSERT_REGIME_SNAPSHOT = """
+INSERT INTO regime_snapshots (
+  snapshot_id, as_of_date, asset, model_run_id, method, state_count, state_label,
+  stress_prob, state_probs, jump_penalty
+)
+VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s)
+ON CONFLICT (asset, as_of_date) DO NOTHING
+"""
+SELECT_ANOMALY_RUN = """
+SELECT run_id, model, params, created_at FROM model_runs
+WHERE task = 'market_anomaly' AND asset = %s AND champion
+ORDER BY created_at DESC LIMIT 1
+"""
+INSERT_MARKET_ANOMALY = """
+INSERT INTO market_anomalies (
+  anomaly_id, asset, day, signal, method, observed_value, threshold_zq, target_q,
+  excess_ratio, direction, model_run_id
+)
+VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+ON CONFLICT (asset, day, signal) DO NOTHING
+"""
+
+@dataclass(frozen=True)
+class ChampionRun:
+    run_id: uuid.UUID
+    model: str
+    params: dict[str, object]
+    created_at: datetime
 
 
 @dataclass(frozen=True)
@@ -306,3 +364,161 @@ class PostgresHistoryStore:
             self._connection.rollback()
             raise HistoryStoreError(f"forecast is not hashable: {error}") from error
         return records
+
+    def has_correlation_snapshot(self, as_of_date: date) -> bool:
+        try:
+            with self._connection.cursor() as cursor:
+                cursor.execute(SELECT_CORRELATION_EXISTS, (as_of_date,))
+                row = cursor.fetchone()
+            self._connection.commit()
+        except psycopg.Error as error:
+            self._connection.rollback()
+            raise HistoryStoreError(
+                f"reading correlation snapshots failed: {type(error).__name__}"
+            ) from error
+        return row is not None
+
+    def latest_covariance_champion(self) -> ChampionRun | None:
+        try:
+            with self._connection.cursor() as cursor:
+                cursor.execute(SELECT_COVARIANCE_CHAMPION)
+                row = cursor.fetchone()
+            self._connection.commit()
+        except psycopg.Error as error:
+            self._connection.rollback()
+            raise HistoryStoreError(
+                f"reading the covariance champion failed: {type(error).__name__}"
+            ) from error
+        if row is None:
+            return None
+        params = row[2] if isinstance(row[2], dict) else {}
+        return ChampionRun(row[0], row[1], params, row[3])
+
+    def insert_correlation_snapshot(self, draft: CorrelationSnapshotDraft) -> bool:
+        metadata = _bounded_json(draft.metadata, MAX_SNAPSHOT_METADATA_BYTES, "metadata")
+        row = (
+            uuid.uuid4(),
+            draft.as_of_date,
+            draft.model_run_id,
+            draft.method,
+            list(draft.assets),
+            list(draft.asset_tiers),
+            list(draft.matrix_upper),
+            draft.fallback_reason,
+            metadata,
+        )
+        try:
+            with self._connection.cursor() as cursor:
+                cursor.execute(INSERT_CORRELATION_SNAPSHOT, row)
+                inserted = cursor.rowcount
+            self._connection.commit()
+        except psycopg.Error as error:
+            self._connection.rollback()
+            raise HistoryStoreError(
+                f"writing the correlation snapshot failed: {type(error).__name__}"
+            ) from error
+        return inserted > 0
+
+    def has_regime_snapshot(self, asset: str, as_of_date: date) -> bool:
+        try:
+            with self._connection.cursor() as cursor:
+                cursor.execute(SELECT_REGIME_EXISTS, (asset, as_of_date))
+                row = cursor.fetchone()
+            self._connection.commit()
+        except psycopg.Error as error:
+            self._connection.rollback()
+            raise HistoryStoreError(
+                f"reading regime snapshots failed: {type(error).__name__}"
+            ) from error
+        return row is not None
+
+    def latest_regime_champion(self, asset: str) -> ChampionRun | None:
+        try:
+            with self._connection.cursor() as cursor:
+                cursor.execute(SELECT_REGIME_CHAMPION, (asset,))
+                row = cursor.fetchone()
+            self._connection.commit()
+        except psycopg.Error as error:
+            self._connection.rollback()
+            raise HistoryStoreError(
+                f"reading the regime champion failed: {type(error).__name__}"
+            ) from error
+        if row is None:
+            return None
+        params = row[2] if isinstance(row[2], dict) else {}
+        return ChampionRun(row[0], row[1], params, row[3])
+
+    def insert_regime_snapshot(self, draft: "RegimeSnapshotDraft") -> bool:
+        state_probs = _bounded_json(draft.state_probs, MAX_STATE_PROBS_BYTES, "state_probs")
+        row = (
+            uuid.uuid4(),
+            draft.as_of_date,
+            draft.asset,
+            draft.model_run_id,
+            draft.method,
+            draft.state_count,
+            draft.state_label,
+            draft.stress_prob,
+            state_probs,
+            draft.jump_penalty,
+        )
+        try:
+            with self._connection.cursor() as cursor:
+                cursor.execute(INSERT_REGIME_SNAPSHOT, row)
+                inserted = cursor.rowcount
+            self._connection.commit()
+        except psycopg.Error as error:
+            self._connection.rollback()
+            raise HistoryStoreError(
+                f"writing the regime snapshot failed: {type(error).__name__}"
+            ) from error
+        return inserted > 0
+
+    def latest_anomaly_run(self, asset: str) -> ChampionRun | None:
+        try:
+            with self._connection.cursor() as cursor:
+                cursor.execute(SELECT_ANOMALY_RUN, (asset,))
+                row = cursor.fetchone()
+            self._connection.commit()
+        except psycopg.Error as error:
+            self._connection.rollback()
+            raise HistoryStoreError(
+                f"reading the anomaly model run failed: {type(error).__name__}"
+            ) from error
+        if row is None:
+            return None
+        params = row[2] if isinstance(row[2], dict) else {}
+        return ChampionRun(row[0], row[1], params, row[3])
+
+    def insert_market_anomalies(self, drafts: Sequence["MarketAnomalyDraft"]) -> int:
+        rows = [
+            (
+                draft.anomaly_id,
+                draft.asset,
+                draft.day,
+                draft.signal,
+                draft.method,
+                draft.observed_value,
+                draft.threshold_zq,
+                draft.target_q,
+                draft.excess_ratio,
+                draft.direction,
+                draft.model_run_id,
+            )
+            for draft in drafts
+        ]
+        if not rows:
+            return 0
+        inserted = 0
+        try:
+            with self._connection.cursor() as cursor:
+                for row in rows:
+                    cursor.execute(INSERT_MARKET_ANOMALY, row)
+                    inserted += cursor.rowcount
+            self._connection.commit()
+        except psycopg.Error as error:
+            self._connection.rollback()
+            raise HistoryStoreError(
+                f"writing market anomalies failed: {type(error).__name__}"
+            ) from error
+        return inserted
