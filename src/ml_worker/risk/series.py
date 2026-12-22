@@ -124,3 +124,24 @@ def _day_values(
 
 def future_sum(values: np.ndarray, start: int, horizon: int) -> float:
     return float(np.sum(values[start : start + horizon]))
+
+
+def hourly_log_returns(bars: Sequence[HourlyClose]) -> dict[date, np.ndarray]:
+    by_day: dict[date, list[HourlyClose]] = {}
+    for bar in bars:
+        by_day.setdefault(bar.hour_start.astimezone(UTC).date(), []).append(bar)
+    result: dict[date, np.ndarray] = {}
+    previous_close: float | None = None
+    previous_day: date | None = None
+    for day in sorted(by_day):
+        hours = sorted(by_day[day], key=lambda bar: bar.hour_start)
+        complete = _complete_day(hours)
+        contiguous = previous_day is not None and day - previous_day == timedelta(days=1)
+        if complete and contiguous and previous_close is not None:
+            closes = np.array([previous_close] + [bar.close for bar in hours], dtype=float)
+            returns = np.diff(np.log(closes))
+            if np.isfinite(returns).all():
+                result[day] = returns
+        previous_close = hours[-1].close if complete else None
+        previous_day = day if complete else None
+    return result
