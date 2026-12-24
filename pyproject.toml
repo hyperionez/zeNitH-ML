@@ -27,6 +27,18 @@ worker = [
     "arch>=8.0,<10.0",
     "lightgbm>=4.7,<5.0",
     "scipy>=1.14,<2.0",
+    "chronos-forecasting>=3.0,<4.0",
+]
+
+fm = [
+    "granite-tsfm>=0.3.12,<0.4",
+    "huggingface-hub>=1.0,<3.0",
+    "einops>=0.8,<1.0",
+    "safetensors>=0.5,<1.0",
+    "psutil>=6.0,<8.0",
+]
+fm-optional = [
+    "toto-2>=2.0,<3.0; python_version >= '3.12'",
 ]
 
 [project.scripts]
@@ -35,22 +47,28 @@ ml-worker-index = "ml_worker.rag.__main__:main"
 ml-worker-history = "ml_worker.risk.__main__:main"
 ml-worker-evaluate = "ml_worker.risk.evaluate:main"
 ml-worker-forecast = "ml_worker.risk.forecast:main"
+ml-worker-covariance = "ml_worker.risk.covariance_eval:main"
+ml-worker-regime = "ml_worker.risk.regime:main"
 rag-eval = "rag_eval.__main__:main"
+fm-eval = "fm_eval.__main__:main"
 
 [dependency-groups]
-dev = ["pytest>=8"]
+dev = ["pytest>=8", "pyyaml>=6.0,<7.0"]
 
 [build-system]
 requires = ["hatchling"]
 build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
-packages = ["src/crypto_analyzer", "src/ml_worker", "src/rag_eval"]
+packages = ["src/crypto_analyzer", "src/ml_worker", "src/rag_eval", "src/fm_eval"]
 
 [[tool.uv.index]]
 name = "pytorch-cpu"
 url = "https://download.pytorch.org/whl/cpu"
 explicit = true
+
+[tool.uv]
+override-dependencies = ["torch>=2.14,<3.0", "scikit-learn>=1.7,<2.0"]
 
 [tool.uv.sources]
 torch = { index = "pytorch-cpu" }
