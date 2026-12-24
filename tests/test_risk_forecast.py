@@ -26,6 +26,9 @@ from ml_worker.risk.forecast import (
     FAILURE_RETRY_SECONDS,
     MAX_FORECAST_VALUE,
     MAX_SLEEP_SECONDS,
+    SHORT_HISTORY_MIN_DAYS,
+    SHORT_HISTORY_MODEL,
+    SHORT_HISTORY_VAR_MODEL,
     ForecastError,
     asset_drafts,
     champion_model,
@@ -34,6 +37,7 @@ from ml_worker.risk.forecast import (
     next_run_at,
     run_daily,
     run_forever,
+    short_history_drafts,
 )
 from ml_worker.risk.forecast_hash import (
     FORECAST_HASH_VERSION_V1,
@@ -334,6 +338,30 @@ class FakeForecastStore:
         self.appended.extend(drafts)
         return list(drafts)
 
+    def has_correlation_snapshot(self, as_of_date: date) -> bool:
+        return True
+
+    def latest_covariance_champion(self):
+        return None
+
+    def insert_correlation_snapshot(self, draft) -> bool:
+        return True
+
+    def has_regime_snapshot(self, asset: str, as_of_date: date) -> bool:
+        return True
+
+    def latest_regime_champion(self, asset: str):
+        return None
+
+    def insert_regime_snapshot(self, draft) -> bool:
+        return True
+
+    def latest_anomaly_run(self, asset: str):
+        return None
+
+    def insert_market_anomalies(self, drafts) -> int:
+        return len(drafts)
+
 
 class EmptyKlineSource:
     def fetch(self, symbol: str, start_milliseconds: int, limit: int) -> list[object]:
@@ -347,13 +375,15 @@ def test_run_daily_skips_invalid_existing_short_and_isolates_failures():
     min_days = required_days(HORIZONS)
 
     full_closes = make_hourly_closes(yesterday, min_days)
-    short_closes = make_hourly_closes(yesterday, min_days - 10)
+    too_short_closes = make_hourly_closes(yesterday, SHORT_HISTORY_MIN_DAYS - 1)
+    mid_history_closes = make_hourly_closes(yesterday, 120)
 
     store = FakeForecastStore(
-        assets=["USDT", "bad$sym", "DONE", "SHORT", "BROKEN", "SOL"],
+        assets=["USDT", "bad$sym", "DONE", "TINY", "MID", "BROKEN", "SOL"],
         existing={("DONE", valid_from)},
         closes_by_asset={
-            "SHORT": short_closes,
+            "TINY": too_short_closes,
+            "MID": mid_history_closes,
             "BROKEN": full_closes,
             "SOL": full_closes,
         },
@@ -380,12 +410,54 @@ def test_run_daily_skips_invalid_existing_short_and_isolates_failures():
         report = run_daily(store, EmptyKlineSource(), lambda: now_value, "commit1", pause=lambda _: None)
 
     assert report.day == valid_from
-    assert report.skipped == ("USDT", "bad$sym", "DONE", "SHORT")
+    assert report.skipped == ("USDT", "bad$sym", "DONE", "TINY")
     assert report.failed == ("BROKEN",)
-    assert report.written == ("SOL",)
-    assert [draft.asset for draft in store.appended] == ["SOL"]
+    assert report.written == ("MID", "SOL")
+    assert [draft.asset for draft in store.appended if draft.asset == "SOL"] == ["SOL"]
+    mid_targets = {draft.target for draft in store.appended if draft.asset == "MID"}
+    assert mid_targets == {"vol_1d", "vol_7d"}
     called_assets = [call.args[0] for call in mock_backfill.call_args_list]
-    assert called_assets == ["SHORT", "BROKEN", "SOL"]
+    assert called_assets == ["TINY", "MID", "BROKEN", "SOL"]
+
+
+def test_short_history_drafts_covers_vol_only_and_var_thresholds():
+    valid_from = datetime(2026, 12, 16, 0, 0, tzinfo=UTC)
+    yesterday = date(2026, 12, 15)
+
+    too_short = make_daily_series("NEW", yesterday, SHORT_HISTORY_MIN_DAYS - 1)
+    with pytest.raises(ForecastError, match="shorter than"):
+        short_history_drafts(too_short, valid_from, lambda runs: [uuid4() for _ in runs], "c1")
+
+    recorded_vol_only: list[ModelRunRecord] = []
+
+    def store_vol_only(runs):
+        recorded_vol_only.extend(runs)
+        return [uuid4() for _ in runs]
+
+    vol_only_series = make_daily_series("MID", yesterday, SHORT_HISTORY_MIN_DAYS)
+    vol_only_drafts = short_history_drafts(vol_only_series, valid_from, store_vol_only, "c1")
+    assert {draft.target for draft in vol_only_drafts} == {"vol_1d", "vol_7d"}
+    assert all(run.model == SHORT_HISTORY_MODEL for run in recorded_vol_only)
+
+    recorded_with_var: list[ModelRunRecord] = []
+
+    def store_with_var(runs):
+        recorded_with_var.extend(runs)
+        return [uuid4() for _ in runs]
+
+    with_var_series = make_daily_series("MIDVAR", yesterday, 280)
+    with_var_drafts = short_history_drafts(with_var_series, valid_from, store_with_var, "c1")
+    assert {draft.target for draft in with_var_drafts} == {
+        "vol_1d",
+        "vol_7d",
+        "var_95_1d",
+        "es_95_1d",
+        "var_99_1d",
+        "es_99_1d",
+    }
+    var_runs = [run for run in recorded_with_var if run.task == VAR_TASK]
+    assert len(var_runs) == 2
+    assert all(run.model == SHORT_HISTORY_VAR_MODEL for run in var_runs)
 
 
 def test_run_daily_catches_history_error_and_continues():
